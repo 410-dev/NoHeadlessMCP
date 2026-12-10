@@ -4,7 +4,8 @@ import { randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, unlinkSync, chmodSync, mkdirSync, renameSync, copyFileSync, statSync } from "node:fs";
 import { join, resolve, sep, basename, extname, dirname } from "node:path";
 import { VERSION, ErrorCodes, streamTypeOf } from "@nohead/protocol";
-import { SOCK_DIR, ensureDirs, loadPolicy, urlAllowed, expandHome, log, audit } from "./config.js";
+import { SOCK_DIR, HOME, ensureDirs, loadPolicy, urlAllowed, expandHome, log, audit } from "./config.js";
+import { readFileSync } from "node:fs";
 
 class HostError extends Error {
   constructor(public code: string, message: string, public data?: any) {
@@ -14,10 +15,12 @@ class HostError extends Error {
 
 interface Client {
   id: number;
-  conn: net.Socket;
+  conn?: net.Socket;
   session: string;
   persistent: boolean;
   buf: string;
+  send: (obj: any) => void;
+  remote?: string; // gateway key name for remote (gateway) clients
 }
 
 const MIME_EXT: Record<string, string> = {
@@ -71,7 +74,9 @@ export async function runNativeHost(argv: string[]) {
     try {
       if (sockPath && existsSync(sockPath)) unlinkSync(sockPath);
     } catch {}
-    for (const c of clients) c.conn.destroy();
+    for (const c of clients) c.conn?.destroy();
+    shuttingDown = true;
+    linkSock?.destroy();
     setTimeout(() => process.exit(0), 50);
   };
   process.stdin.on("end", () => shutdown("stdin end"));
@@ -86,6 +91,7 @@ export async function runNativeHost(argv: string[]) {
         browser = msg.browser;
         log("extension hello", msg);
         if (!server) startServer();
+        startLink();
         break;
       case "res": {
         const p = pending.get(msg.id);
@@ -139,7 +145,7 @@ export async function runNativeHost(argv: string[]) {
       unlinkSync(sockPath);
     } catch {}
     server = net.createServer((conn) => {
-      const c: Client = { id: nextClientId++, conn, session: "s-" + randomBytes(4).toString("hex"), persistent: false, buf: "" };
+      const c: Client = { id: nextClientId++, conn, session: "s-" + randomBytes(4).toString("hex"), persistent: false, buf: "", send: (o) => !conn.destroyed && conn.write(JSON.stringify(o) + "\n") };
       clients.add(c);
       conn.setEncoding("utf8");
       conn.on("data", (d: string) => {
@@ -174,7 +180,80 @@ export async function runNativeHost(argv: string[]) {
   }
 
   function write(c: Client, obj: any) {
-    if (!c.conn.destroyed) c.conn.write(JSON.stringify(obj) + "\n");
+    c.send(obj);
+  }
+
+  // ------------------------------------------------ reverse link to a NoHeadless gateway (e.g. a Docker container)
+  let linkSock: net.Socket | null = null;
+  let shuttingDown = false;
+  let linkBackoff = 2000;
+  const linkClients = new Map<string, Client>();
+  function gatewayConfig(): { url: string; token: string } | null {
+    try {
+      const g = JSON.parse(readFileSync(join(HOME, "gateway.json"), "utf8"));
+      return g?.url && g?.token && g.enabled !== false ? g : null;
+    } catch {
+      return null;
+    }
+  }
+  function startLink() {
+    if (linkSock || shuttingDown) return;
+    const g = gatewayConfig();
+    if (!g) return;
+    const u = new URL(g.url.replace(/^tcp:/, "http:"));
+    const sock = net.createConnection(Number(u.port || 7334), u.hostname);
+    linkSock = sock;
+    let buf = "";
+    const lsend = (o: any) => !sock.destroyed && sock.write(JSON.stringify(o) + "\n");
+    sock.setEncoding("utf8");
+    sock.setKeepAlive(true, 15000);
+    sock.on("connect", () => {
+      linkBackoff = 2000;
+      lsend({ t: "hello", token: g.token, browser, pid: process.pid, version: VERSION, extension: extHello });
+      log("gateway link connected", g.url);
+    });
+    sock.on("data", (d: string) => {
+      buf += d;
+      let i: number;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (!line.trim()) continue;
+        let m: any;
+        try {
+          m = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (m.t === "open") {
+          const c: Client = { id: nextClientId++, session: m.session, persistent: m.persistent !== false, buf: "", remote: m.key, send: (o) => lsend({ t: "rpc", cid: m.cid, msg: o }) };
+          linkClients.set(m.cid, c);
+          clients.add(c);
+        } else if (m.t === "rpc") {
+          const c = linkClients.get(m.cid);
+          if (c) handle(c, m.msg);
+          else lsend({ t: "rpc", cid: m.cid, msg: { jsonrpc: "2.0", id: m.msg?.id, error: { code: -32000, message: "unknown channel", data: { code: "no_browser" } } } });
+        } else if (m.t === "close") {
+          const c = linkClients.get(m.cid);
+          if (c) {
+            linkClients.delete(m.cid);
+            clients.delete(c);
+            if (!c.persistent && extHello) toExt(c.session, "session.end", { session: c.session, closeTabs: loadPolicy().closeTabsOnSessionEnd }, 5000).catch(() => {});
+          }
+        } else if (m.t === "error") {
+          log("gateway refused link:", m.message);
+          linkBackoff = 60000;
+        }
+      }
+    });
+    sock.on("error", () => {});
+    sock.on("close", () => {
+      for (const c of linkClients.values()) clients.delete(c);
+      linkClients.clear();
+      linkSock = null;
+      if (!shuttingDown) setTimeout(startLink, linkBackoff);
+      linkBackoff = Math.min(linkBackoff * 2, 60000);
+    });
   }
 
   async function handle(c: Client, req: any) {
@@ -192,7 +271,7 @@ export async function runNativeHost(argv: string[]) {
   async function route(c: Client, method: string, params: any): Promise<any> {
     const policy = loadPolicy();
     if (policy.audit && !method.startsWith("host.")) {
-      audit({ session: c.session, method, tab: params.tab, url: params.url, ref: params.ref, selector: params.selector, key: params.key, textLen: typeof params.text === "string" ? params.text.length : undefined, count: params.urls?.length ?? params.items?.length });
+      audit({ session: c.session, remote: c.remote, method, tab: params.tab, url: params.url, ref: params.ref, selector: params.selector, key: params.key, textLen: typeof params.text === "string" ? params.text.length : undefined, count: params.urls?.length ?? params.items?.length });
     }
     switch (method) {
       case "host.hello":
@@ -200,6 +279,7 @@ export async function runNativeHost(argv: string[]) {
       case "host.policy":
         return policy;
       case "session.set":
+        if (c.remote) throw new HostError(ErrorCodes.BAD_PARAMS, "session is managed by the gateway");
         if (!params.name || !/^[\w.:-]{1,64}$/.test(params.name)) throw new HostError(ErrorCodes.BAD_PARAMS, "session name must match [\\w.:-]{1,64}");
         c.session = params.name;
         c.persistent = params.persistent !== false;

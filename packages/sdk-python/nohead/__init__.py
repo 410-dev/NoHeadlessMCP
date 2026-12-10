@@ -80,7 +80,12 @@ def discover() -> list[dict]:
 class NoHead:
     """High-level client. Methods mirror the JSON-RPC API (see docs/API.md)."""
 
-    def __init__(self, browser: Optional[str] = None, session: Optional[str] = None, persistent: bool = True, wait: float = 10.0):
+    def __init__(self, browser: Optional[str] = None, session: Optional[str] = None, persistent: bool = True, wait: float = 10.0,
+                 url: Optional[str] = None, api_key: Optional[str] = None):
+        """Local mode talks to the native host socket. Remote mode (url + api_key, or env NOHEAD_URL /
+        NOHEAD_API_KEY) talks to a NoHeadless gateway over HTTP."""
+        self.url = (url or os.environ.get("NOHEAD_URL") or "").rstrip("/") or None
+        self.api_key = api_key or os.environ.get("NOHEAD_API_KEY")
         self.browser = browser or os.environ.get("NOHEAD_BROWSER")
         self.session = session or os.environ.get("NOHEAD_SESSION") or "python"
         self.persistent = persistent
@@ -103,8 +108,29 @@ class NoHead:
                 raise NoHeadError("no_browser", f"no connected browser (available: {[h['browser'] for h in hosts]})")
             time.sleep(0.5)
 
+    def _remote(self, path: str, body: Optional[dict] = None) -> Any:
+        import urllib.request, urllib.error
+        headers = {"content-type": "application/json", "authorization": f"Bearer {self.api_key or ''}", "x-nohead-session": self.session}
+        if self.browser:
+            headers["x-nohead-browser"] = self.browser
+        req = urllib.request.Request(self.url + path, data=json.dumps(body).encode() if body is not None else None, headers=headers, method="POST" if body is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=3700) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raise NoHeadError("unauthorized" if e.code == 401 else "internal", f"gateway HTTP {e.code}: {e.read()[:200]!r}")
+
+    def browsers(self) -> list:
+        return self._remote("/v1/browsers")["browsers"] if self.url else discover()
+
     def call(self, method: str, **params) -> Any:
         params = {k: v for k, v in params.items() if v is not None}
+        if self.url:
+            r = self._remote("/v1/rpc", {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+            if "error" in r:
+                err = r["error"]
+                raise NoHeadError((err.get("data") or {}).get("code", "internal"), err.get("message", ""), err.get("data"))
+            return r.get("result")
         for attempt in range(2):
             try:
                 return self.connect().call(method, params)
@@ -120,7 +146,8 @@ class NoHead:
             self._conn = None
 
     def __enter__(self):
-        self.connect()
+        if not self.url:
+            self.connect()
         return self
 
     def __exit__(self, *a):

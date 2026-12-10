@@ -6,3 +6,4 @@ tests/.out/
 *.pem
 .web-ext-profile/
 __pycache__/
+.env

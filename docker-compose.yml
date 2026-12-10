@@ -1,0 +1,16 @@
+# NoHeadless gateway. Set TS_IP in .env to this machine's Tailscale IPv4 (see scripts/gateway-up.sh).
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: docker/gateway.Dockerfile
+    image: noheadless-gateway:latest
+    container_name: noheadless-gateway
+    restart: unless-stopped
+    volumes:
+      - nohead-data:/data
+    ports:
+      - "${TS_IP:-127.0.0.1}:${NOHEAD_PORT:-7333}:7333"   # API (MCP /mcp, JSON-RPC /v1/rpc) — tailnet only
+      - "127.0.0.1:${NOHEAD_LINK_PORT:-7334}:7334"         # link from this machine's native hosts — loopback only
+volumes:
+  nohead-data:

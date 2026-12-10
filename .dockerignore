@@ -1,0 +1,8 @@
+**/node_modules
+**/dist
+.git
+.web-ext-profile
+tests
+docs
+packages/extension
+packages/sdk-python

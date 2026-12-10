@@ -133,6 +133,8 @@ export interface NoHeadOptions {
   session?: string; // named session (persistent across reconnects)
   persistent?: boolean; // keep tabs owned after disconnect (default true for named sessions)
   waitMs?: number; // how long to wait for a browser to appear
+  url?: string; // remote gateway, e.g. http://m1max.tailnet.ts.net:7333 (env NOHEAD_URL)
+  apiKey?: string; // gateway API key (env NOHEAD_API_KEY)
 }
 
 /** High-level client with auto-discovery and reconnect (e.g. after the extension reloads). */
@@ -143,6 +145,23 @@ export class NoHead {
   constructor(public opts: NoHeadOptions = {}) {
     this.browser = opts.browser ?? process.env.NOHEAD_BROWSER ?? undefined;
     this.session = opts.session ?? process.env.NOHEAD_SESSION ?? undefined;
+    this.opts.url ??= process.env.NOHEAD_URL || undefined;
+    this.opts.apiKey ??= process.env.NOHEAD_API_KEY || undefined;
+  }
+
+  get remote() {
+    return !!this.opts.url;
+  }
+
+  private async remoteFetch(path: string, init: any = {}) {
+    const base = this.opts.url!.replace(/\/+$/, "");
+    const r = await fetch(base + path, {
+      ...init,
+      headers: { "content-type": "application/json", authorization: `Bearer ${this.opts.apiKey ?? ""}`, ...(this.session ? { "x-nohead-session": this.session } : {}), ...(this.browser ? { "x-nohead-browser": this.browser } : {}), ...(init.headers || {}) },
+    });
+    if (r.status === 401) throw new NoHeadError("unauthorized", "gateway rejected the API key");
+    if (!r.ok) throw new NoHeadError("internal", `gateway HTTP ${r.status}: ${await r.text()}`);
+    return r.json();
   }
 
   async connect(): Promise<HostConnection> {
@@ -168,6 +187,11 @@ export class NoHead {
   }
 
   async call(method: string, params: any = {}): Promise<any> {
+    if (this.remote) {
+      const r: any = await this.remoteFetch("/v1/rpc", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+      if (r.error) throw new NoHeadError(r.error.data?.code ?? "internal", r.error.message, r.error.data);
+      return r.result;
+    }
     for (let attempt = 0; ; attempt++) {
       const c = await this.connect();
       try {
@@ -185,6 +209,17 @@ export class NoHead {
   close() {
     this.conn?.close();
     this.conn = null;
+  }
+
+  async listBrowsers() {
+    if (this.remote) return (await this.remoteFetch("/v1/browsers")).browsers;
+    return discover();
+  }
+
+  async select(browser: string) {
+    this.browser = browser;
+    this.close();
+    if (!this.remote) await this.connect();
   }
 
   // convenience

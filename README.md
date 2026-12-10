@@ -97,6 +97,17 @@ Each HTTP MCP session gets its own browser session, with its own window and tabs
 
 A typical agent loop: `tab_open`, then `snapshot` (to get `[ref=e12]`), then `click`/`type` with that ref, then `snapshot` again. Page content comes back wrapped in `<untrusted-page-content>`.
 
+## Share over Tailscale (gateway, Docker)
+
+`./scripts/gateway-up.sh` starts a `noheadless-gateway` container.
+
+* It exposes MCP (`/mcp`) and JSON-RPC (`/v1/rpc`) on this machine's **Tailscale IP only**, with **API-key auth**.
+* Native hosts link into it over a loopback-only port.
+* Remote agents use `claude mcp add --transport http noheadless http://<machine>.<tailnet>.ts.net:7333/mcp --header "Authorization: Bearer nhk_..."`.
+* Scripts can set `NOHEAD_URL` and `NOHEAD_API_KEY` to use the gateway.
+
+See [docs/GATEWAY.md](docs/GATEWAY.md).
+
 ## CLI
 
 ```bash
@@ -189,6 +200,7 @@ The file is reloaded automatically when it changes.
 pnpm test:e2e                     # both connected browsers (needs Chrome + Firefox with the extension)
 node tests/e2e/run.mjs --browser chrome --only media
 python3 -I tests/e2e/python_smoke.py
+NOHEAD_URL=http://<gw>:7333 node tests/e2e/gateway.mjs   # gateway auth/isolation tests
 ```
 
 The suite starts a local fixture server and drives the real browsers over MCP. It has 37 tests per browser, covering:

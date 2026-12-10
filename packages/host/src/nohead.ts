@@ -13,6 +13,13 @@ Setup:
 Servers:
   nohead mcp [--browser chrome|firefox] [--session NAME]         MCP over stdio
   nohead mcp --http --token SECRET [--port 7333] [--host 127.0.0.1]
+  nohead gateway [--port 7333] [--link-port 7334]                 network gateway (API keys; see docs/GATEWAY.md)
+  nohead gateway keys add <name> [--browsers chrome,firefox] | keys list | keys revoke <name>
+  nohead gateway link-token                                       print the token native hosts use to link
+  nohead link set <tcp://host:7334> <link-token> | link off | link status   connect this machine's browsers to a gateway
+
+Remote use: set NOHEAD_URL=http://<gateway>:7333 and NOHEAD_API_KEY=nhk_... and every command below
+(and the TS/Python SDKs, and \`nohead mcp\`) goes through the gateway instead of local sockets.
 
 Browser (global: --browser B, --session NAME (default "cli"), --tab ID, --json):
   nohead tabs [--all]
@@ -69,6 +76,34 @@ async function main() {
     const { runMcp } = await import("./mcp.js");
     return runMcp(argv.slice(1));
   }
+  if (cmd === "gateway") {
+    const { gatewayCommand } = await import("./gateway.js");
+    try {
+      return await gatewayCommand(argv.slice(1));
+    } catch (e: any) {
+      console.error(`error: ${e?.message ?? e}`);
+      process.exit(1);
+    }
+  }
+  if (cmd === "link") {
+    const { join } = await import("node:path");
+    const { writeFileSync, readFileSync, existsSync, mkdirSync } = await import("node:fs");
+    const { HOME } = await import("./config.js");
+    const f = join(HOME, "gateway.json");
+    const sub = argv[1];
+    if (sub === "set") {
+      if (!argv[2] || !argv[3]) throw new Error("usage: nohead link set tcp://host:7334 <link-token>");
+      mkdirSync(HOME, { recursive: true, mode: 0o700 });
+      writeFileSync(f, JSON.stringify({ url: argv[2], token: argv[3], enabled: true }, null, 2) + "\n", { mode: 0o600 });
+      console.log(`saved ${f}. Run \`nohead reload-extension\` (per browser) or restart the browser to (re)link.`);
+    } else if (sub === "off") {
+      if (existsSync(f)) writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), enabled: false }, null, 2) + "\n", { mode: 0o600 });
+      console.log("gateway link disabled (takes effect when the native host restarts)");
+    } else {
+      console.log(existsSync(f) ? JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), token: "***" }, null, 2) : "no gateway link configured");
+    }
+    return;
+  }
   if (cmd === "install") {
     const { install } = await import("./install.js");
     console.log(JSON.stringify(install(argv.slice(1)), null, 2));
@@ -84,9 +119,10 @@ async function main() {
     return;
   }
   if (cmd === "status") {
-    const l = await discover();
+    const l: any[] = process.env.NOHEAD_URL ? await new NoHead().listBrowsers() : await discover();
+    if (process.env.NOHEAD_URL) console.log(`(via gateway ${process.env.NOHEAD_URL})`);
     if (!l.length) console.log("no browsers connected (is the extension loaded and `nohead install` done?)");
-    for (const b of l) console.log(`${b.browser}\tpid ${b.pid}\text ${b.extension?.version ?? "?"}\t${b.path}`);
+    for (const b of l) console.log(`${b.browser}\tpid ${b.pid}\text ${b.extension?.version ?? "?"}\t${b.path ?? "remote"}`);
     return;
   }
 
