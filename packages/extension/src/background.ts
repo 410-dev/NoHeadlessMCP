@@ -20,7 +20,7 @@ const current = new Map<string, number>(); // session -> current tabId
 const userGranted = new Set<number>(); // tabs the user explicitly allowed via popup
 const tabQueues = new Map<number, Promise<any>>();
 const attached = new Set<number>(); // chrome.debugger attached tabs
-let agentWindowId: number | null = null;
+const agentWindows = new Map<string, number>(); // session -> dedicated window
 const groupByWindow = new Map<number, number>();
 let lastPolicy: any = {};
 let sessionsSeen = new Set<string>();
@@ -68,7 +68,7 @@ api.tabs.onRemoved.addListener((tabId: number) => {
   updateBadge();
 });
 api.windows?.onRemoved?.addListener((wid: number) => {
-  if (wid === agentWindowId) agentWindowId = null;
+  for (const [s, w] of agentWindows) if (w === wid) agentWindows.delete(s);
   groupByWindow.delete(wid);
 });
 api.debugger?.onDetach?.addListener((src: any) => attached.delete(src.tabId));
@@ -412,16 +412,32 @@ function wantTrusted(params: any) {
 }
 
 // ---------------------------------------------------------------- windows / groups
-async function agentWindow(): Promise<number | null> {
-  if (agentWindowId !== null) {
+async function agentWindow(session: string): Promise<number | null> {
+  const wid = agentWindows.get(session);
+  if (wid !== undefined) {
     try {
-      await api.windows.get(agentWindowId);
-      return agentWindowId;
+      await api.windows.get(wid);
+      return wid;
     } catch {
-      agentWindowId = null;
+      agentWindows.delete(session);
     }
   }
   return null;
+}
+
+/** trusted (CDP) input only reaches the active tab of a window: activate our tab first */
+async function ensureActive(tabId: number) {
+  const t = await api.tabs.get(tabId);
+  if (!t.active) {
+    await api.tabs.update(tabId, { active: true });
+    await sleep(150);
+  }
+}
+async function trustedReady(tabId: number, p: any) {
+  if (!wantTrusted(p)) return false;
+  if (!(await dbgAttach(tabId))) return false;
+  await ensureActive(tabId);
+  return true;
 }
 async function groupTab(tab: any) {
   if (IS_FIREFOX || !api.tabGroups || !api.tabs.group) return;
@@ -541,10 +557,10 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       const url = p.url || "about:blank";
       const where = p.window ?? "dedicated";
       let tab: any;
-      let wid = where === "dedicated" ? await agentWindow() : null;
+      let wid = where === "dedicated" ? await agentWindow(session) : null;
       if (where === "dedicated" && wid === null) {
         const w = await api.windows.create({ url, focused: false, ...(IS_FIREFOX ? {} : { width: 1280, height: 900 }) });
-        agentWindowId = w.id;
+        agentWindows.set(session, w.id);
         tab = w.tabs?.[0] ?? (await api.tabs.query({ windowId: w.id }))[0];
       } else {
         tab = await api.tabs.create({ url, active: p.active ?? where === "dedicated", ...(wid !== null ? { windowId: wid } : {}) });
@@ -655,7 +671,7 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       return screenshot(tabId, session, p);
     case "page.click": {
       const info = await content(tabId, session, "locate", p);
-      if (wantTrusted(p) && (await dbgAttach(tabId))) {
+      if (await trustedReady(tabId, p)) {
         const fresh = await content(tabId, session, "locate", p);
         await cdpClick(tabId, fresh.x, fresh.y, p.button ?? "left", p.double ? 2 : 1);
         return { clicked: fresh.desc, trusted: true };
@@ -664,7 +680,7 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       return { clicked: info.desc, trusted: false };
     }
     case "page.hover": {
-      if (wantTrusted(p) && (await dbgAttach(tabId))) {
+      if (await trustedReady(tabId, p)) {
         const l = await content(tabId, session, "locate", p);
         await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: l.x, y: l.y });
         return { hovered: l.desc, trusted: true };
@@ -672,7 +688,7 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       return { ...(await content(tabId, session, "hover", p)), trusted: false };
     }
     case "page.type": {
-      if (wantTrusted(p) && (await dbgAttach(tabId))) {
+      if (await trustedReady(tabId, p)) {
         const f = await content(tabId, session, "focus", p);
         if (f.editable === false) throw new RpcError(ErrorCodes.BAD_PARAMS, `element is not editable: ${f.desc}`);
         if (p.text) await cdp(tabId, "Input.insertText", { text: String(p.text) });
@@ -696,7 +712,7 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       return content(tabId, session, "select", p);
     case "page.press": {
       if (p.ref || p.selector) await content(tabId, session, "focus", p);
-      if (wantTrusted(p) && (await dbgAttach(tabId))) {
+      if (await trustedReady(tabId, p)) {
         for (const k of String(p.key).split(/\s+/).filter(Boolean)) await cdpKey(tabId, k);
         return { pressed: p.key, trusted: true };
       }
