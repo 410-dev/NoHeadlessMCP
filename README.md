@@ -1,0 +1,203 @@
+# NoHeadlessMCP
+
+Let agents (via MCP) and scripts (CLI / TypeScript / Python) read and control your **real, non-headless Chrome or Firefox** — with your actual profile, logins and cookies — instead of a separate headless browser.
+
+```
+Chrome / Firefox ── NoHeadless extension ──(native messaging)── nohead native-host ──(Unix socket JSON-RPC)── nohead mcp | nohead CLI | SDKs
+```
+
+* Works with the browser you already run. No `--remote-debugging-port`, no relaunch.
+* Agents work in their **own tabs** (a dedicated window per session). They can't touch your tabs unless you grant one.
+* Page reading: accessibility snapshot with element refs, Markdown (Readability), text, links, rendered/source HTML, screenshots.
+* Actions: click, type, fill forms, keys, select, hover, scroll, wait. On Chrome, input is **trusted** (via `chrome.debugger`).
+* Media: collect and filter images, video, audio, documents, archives, embeds and **HLS/DASH manifests** (detection only). Downloads use the **browser session**, so cookies and logins apply.
+* Concurrent sessions with tab ownership, a policy file, and an audit log.
+
+## Requirements
+
+* Node.js ≥ 20 and pnpm
+* Google Chrome ≥ 116 (or Chromium/Brave/Edge), and/or Firefox ≥ 128
+* macOS or Linux (Windows: the manifest/registry install is implemented but untested)
+
+## Install
+
+```bash
+pnpm install
+pnpm build                      # builds packages/extension/dist/{chrome,firefox} and packages/host/dist/nohead.mjs
+node packages/host/dist/nohead.mjs install     # registers the native messaging host for Chrome-family + Firefox
+```
+
+`install` writes the following:
+
+* `~/.nohead/bin/nohead-host`, a wrapper that the browser launches
+* the native messaging manifests (`dev.nohead.host.json`) for every Chrome-family browser found, and for Firefox
+* `~/.nohead/config.json`, the policy file (see below)
+
+Optionally put `nohead` on your PATH: `ln -s "$PWD/packages/host/dist/nohead.mjs" ~/.local/bin/nohead`.
+
+### Load the extension: Chrome
+
+1. Open `chrome://extensions` and turn on **Developer mode**.
+2. Click **Load unpacked** and pick `packages/extension/dist/chrome`.
+
+The extension ID is fixed (`amcdhkjfegbidmhhpdcclohboikacnim`) by the `key` in the manifest, so it matches the installed host manifest. Tip: use a separate Chrome profile for agents.
+
+After rebuilding, run `nohead reload-extension --browser chrome`. There's no need to touch the browser.
+
+### Load the extension: Firefox
+
+Release Firefox only installs **signed** extensions permanently. You have three options:
+
+* **Development**: `pnpm --filter @nohead/extension firefox` runs `web-ext run`. It opens Firefox with a dev profile (`.web-ext-profile/`) and loads the extension temporarily.
+* **Any profile, temporary**: open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and pick `packages/extension/dist/firefox/manifest.json`. It's removed when Firefox restarts.
+* **Permanent in your main profile**: sign it as an unlisted add-on on AMO. Run `npx web-ext sign --channel unlisted --source-dir packages/extension/dist/firefox --api-key $WEB_EXT_API_KEY --api-secret $WEB_EXT_API_SECRET`, then install the resulting `.xpi`.
+
+Check the connection:
+
+```bash
+nohead status
+# chrome   pid 65781  ext 0.1.0  ~/.nohead/sock/chrome-65781.sock
+# firefox  pid 66022  ext 0.1.0  ~/.nohead/sock/firefox-66022.sock
+```
+
+## Use with an MCP client
+
+Claude Code:
+
+```bash
+claude mcp add noheadless -- node /path/to/NoHeadlessMCP/packages/host/dist/nohead.mjs mcp
+# or pin a browser:  ... nohead.mjs mcp --browser firefox
+```
+
+Generic `mcpServers` config:
+
+```json
+{ "mcpServers": { "noheadless": { "command": "node", "args": ["/path/to/packages/host/dist/nohead.mjs", "mcp"] } } }
+```
+
+Remote agents (for example over Tailscale) can use Streamable HTTP with a bearer token:
+
+```bash
+nohead mcp --http --token "$(openssl rand -hex 24)" --host 100.x.y.z --port 7333   # endpoint: http://100.x.y.z:7333/mcp
+```
+
+Each HTTP MCP session gets its own browser session, with its own window and tabs.
+
+### Tools
+
+| Area | Tools |
+|---|---|
+| Browsers | `browsers_list`, `browser_select` |
+| Tabs | `tabs_list`, `tab_open`, `tab_close`, `tab_focus`, `tab_claim` |
+| Navigation | `navigate`, `back`, `forward`, `reload`, `wait_for` |
+| Read | `snapshot`, `get_content` (markdown/text/links), `get_html` (rendered/source, strip, shadow DOM, iframes, save_to), `screenshot` (viewport/element/full page) |
+| Act | `click`, `type`, `fill_form`, `press_key`, `select_option`, `hover`, `scroll` |
+| Debug | `console_logs`, `network_log`, `evaluate` (off by default) |
+| Media | `list_media`, `download_media` |
+
+A typical agent loop: `tab_open`, then `snapshot` (to get `[ref=e12]`), then `click`/`type` with that ref, then `snapshot` again. Page content comes back wrapped in `<untrusted-page-content>`.
+
+## CLI
+
+```bash
+nohead open https://news.ycombinator.com
+nohead snapshot
+nohead click e12
+nohead type e5 "hello" --submit
+nohead content --format markdown
+nohead html --source -o page.html
+nohead screenshot --full -o page.png
+nohead media --kind image --min-width 800 --ext jpg,webp
+nohead media --kind stream --json                         # HLS/DASH manifests
+nohead media --kind image --json | nohead media download --from - -o hn-images
+nohead call page.snapshot '{"selector":"main"}'           # raw JSON-RPC
+```
+
+Global flags: `--browser chrome|firefox`, `--session NAME` (default `cli`; the session keeps its tabs across invocations), `--tab ID`, `--json`.
+
+## SDKs
+
+TypeScript (`packages/host/src/client.ts`):
+
+```ts
+import { NoHead } from "./packages/host/src/client.js";
+const nh = new NoHead({ browser: "chrome", session: "my-script" });
+await nh.open("https://example.com");
+const { snapshot } = await nh.snapshot();
+const { items } = await nh.media({ kind: ["image"], min_width: 600 });
+await nh.download(items, { dir: "example" });
+nh.close();
+```
+
+Python (`packages/sdk-python`, no dependencies):
+
+```python
+from nohead import NoHead
+with NoHead(browser="firefox", session="py") as nh:
+    nh.open("https://example.com")
+    print(nh.content()["markdown"])
+```
+
+## Media collection and filters
+
+`list_media` (and `nohead media`) gathers media from these sources:
+
+* **DOM**: `img` (currentSrc, best or all `srcset` candidates), `picture>source`, lazy attributes (`data-src`, `data-srcset`, `data-original`, …), `video`/`audio`/`source`/`track`, `poster`, `object`/`embed`
+* **CSS**: computed `background-image` and other `url(...)` values
+* **Links**: `<a href>` to media and document extensions, or links with `download`
+* **Meta**: `og:image`, `og:video`, `twitter:image`, icons, preload links, and JSON-LD `contentUrl`/`thumbnailUrl`
+* **Embeds**: YouTube, Vimeo, Dailymotion, Twitch, Spotify and SoundCloud iframes (platform and ID)
+* **Network**: resources observed with their MIME type (webRequest and Resource Timing), including **HLS (`.m3u8`) and DASH (`.mpd`) manifests** behind `blob:` players
+
+Filters: `kind`, `ext`, `mime` (`image/*`), `min_width`/`min_height`, `min_bytes`/`max_bytes` (sizes are probed with HEAD requests), `domain_include`/`domain_exclude`, `same_origin`, `url_regex`, `visible_only`, `in_scope` (a ref or CSS selector), `source`, `dedupe`, `best_srcset`, `scroll_to_load` (triggers lazy loading), `limit`/`cursor`.
+
+`download_media` takes URLs or `list_media` items and picks a download path:
+
+* **Files up to `fetchMaxBytes`** (default 50 MB) are fetched inside the extension with the browser's cookies, then streamed in chunks to the host.
+* **Larger files** go through the browser's own download manager and are then moved into place.
+* **Streams** are detection-only. Pass the manifest URL to yt-dlp or ffmpeg.
+
+All files land in `downloadDir` (default `~/Downloads/nohead`), with path-traversal protection, file name sanitizing, de-duplicated names and an executable blocklist.
+
+## Policy: `~/.nohead/config.json`
+
+The file is reloaded automatically when it changes.
+
+| key | default | meaning |
+|---|---|---|
+| `allowUserTabs` | `false` | let agents list and use your own tabs (otherwise only their own tabs, plus tabs you grant in the extension popup) |
+| `allowEvaluate` | `false` | enable `evaluate` (arbitrary JS) |
+| `allowedDomains` / `blockedDomains` | `[]` | restrict `navigate`, `tab_open` and downloads |
+| `downloadDir` | `~/Downloads/nohead` | all downloads stay inside this directory |
+| `maxDownloadBytes` / `fetchMaxBytes` | 2 GB / 50 MB | size limits / the cutoff for the fetch path vs the browser download path |
+| `maxConcurrentDownloads` | 4 | |
+| `blockedExtensions` | exe, msi, pkg, app, sh, … | refused download types |
+| `closeTabsOnSessionEnd` | `false` | close a session's tabs when its client disconnects (otherwise they become *orphaned*, and any session can claim them) |
+| `audit` | `true` | append every call to `~/.nohead/audit.log` |
+
+## Security model
+
+* The native host only accepts the NoHeadless extension IDs (`allowed_origins` / `allowed_extensions`). Its socket lives in `~/.nohead/sock/` with mode `0600`.
+* HTTP MCP requires a bearer token and binds to `127.0.0.1` by default.
+* Agents get their own window per session. Your tabs are off-limits unless you grant them (popup) or enable `allowUserTabs`. A session can't touch another session's tabs.
+* Password and credit-card fields are masked in snapshots. `evaluate` is off by default. Every call is audited.
+* On Chrome, trusted input uses `chrome.debugger`, so Chrome shows its "is debugging this browser" bar on agent tabs.
+
+## Tests
+
+```bash
+pnpm test:e2e                     # both connected browsers (needs Chrome + Firefox with the extension)
+node tests/e2e/run.mjs --browser chrome --only media
+python3 -I tests/e2e/python_smoke.py
+```
+
+The suite starts a local fixture server and drives the real browsers over MCP. It has 37 tests per browser, covering:
+
+* tabs, navigation, snapshot and refs, actions, waits, HTML and content, screenshots, console and network
+* the evaluate policy
+* every media source and filter, plus HLS/DASH detection
+* downloads: the fetch path, cookie-protected files, the browser download path, the executable block, and path traversal
+* parallel sessions with tab isolation
+* MCP over HTTP with auth, and the CLI
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the architecture and [docs/API.md](docs/API.md) for the JSON-RPC API.

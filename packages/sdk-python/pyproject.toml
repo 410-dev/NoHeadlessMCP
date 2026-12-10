@@ -1,0 +1,10 @@
+[project]
+name = "nohead"
+version = "0.1.0"
+description = "Python client for NoHeadless: control your real Chrome/Firefox via the NoHeadless native host"
+requires-python = ">=3.9"
+readme = "README.md"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
