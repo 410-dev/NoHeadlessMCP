@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { VERSION } from "@nohead/protocol";
+import { VERSION, selectBrowser } from "@nohead/protocol";
 import { buildServer, type Backend } from "./mcp.js";
 import { NoHeadError } from "./client.js";
 import { ADMIN_HTML } from "./admin-ui.js";
@@ -119,6 +119,9 @@ class Link {
   get browser(): string {
     return this.info.browser;
   }
+  get label(): string | null {
+    return this.info.label ?? null;
+  }
   send(o: any) {
     if (!this.sock.destroyed) this.sock.write(JSON.stringify(o) + "\n");
   }
@@ -175,12 +178,12 @@ class RemoteBackend implements Backend {
   cid = randomUUID();
   usedLinks = new Set<Link>();
   constructor(public key: ApiKey, public session: string, public browser?: string, public persistent = false) {
-    if (browser && key.browsers && !key.browsers.includes(browser)) throw new NoHeadError("policy_denied", `key "${key.name}" may not use ${browser}`);
+    if (browser && key.browsers && !key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${key.name}" may not use ${browser}`);
   }
   pick(): Link {
     const ls = liveLinks(this.key.browsers);
-    const l = this.browser ? ls.filter((x) => x.browser === this.browser).pop() : ls[ls.length - 1];
-    if (!l) throw new NoHeadError("no_browser", `no connected browser${this.browser ? ` "${this.browser}"` : ""} (available: ${ls.map((x) => x.browser).join(", ") || "none"})`);
+    const l = selectBrowser([...ls].reverse(), this.browser);
+    if (!l) throw new NoHeadError("no_browser", `no connected browser${this.browser ? ` "${this.browser}"` : ""} (available: ${ls.map((x) => (x.label ? `${x.browser}:${x.label}` : x.browser)).join(", ") || "none"})`);
     return l;
   }
   async call(method: string, params: any = {}) {
@@ -191,10 +194,10 @@ class RemoteBackend implements Backend {
     return l.rpc(this.cid, this.session, this.key.name, this.persistent, method, params);
   }
   async listBrowsers() {
-    return liveLinks(this.key.browsers).map((l) => ({ browser: l.browser, hostname: l.hostname, pid: l.info.pid, version: l.info.version, extension: l.info.extension }));
+    return liveLinks(this.key.browsers).map((l) => ({ browser: l.browser, label: l.label, hostname: l.hostname, pid: l.info.pid, version: l.info.version, extension: l.info.extension }));
   }
   async select(browser: string) {
-    if (this.key.browsers && !this.key.browsers.includes(browser)) throw new NoHeadError("policy_denied", `key "${this.key.name}" may not use ${browser}`);
+    if (this.key.browsers && !this.key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${this.key.name}" may not use ${browser}`);
     this.browser = browser;
   }
   close() {
@@ -242,7 +245,7 @@ export async function runGateway(args: string[]) {
               return;
             }
             clearTimeout(helloTimer);
-            link = new Link(sock, { browser: m.browser, pid: m.pid, version: m.version, extension: m.extension, hostname: m.hostname });
+            link = new Link(sock, { browser: m.browser, label: m.label ?? null, pid: m.pid, version: m.version, extension: m.extension, hostname: m.hostname });
             links.push(link);
             console.error(`browser linked: ${m.browser} (host pid ${m.pid}) from ${sock.remoteAddress}`);
             continue;
@@ -378,7 +381,8 @@ export async function runGateway(args: string[]) {
       for (const l of liveLinks()) m.set(l.hostname, [...(m.get(l.hostname) ?? []), l]);
       return m;
     };
-    const findLink = (hostname: string, browser?: string) => liveLinks().find((l) => l.hostname === hostname && (!browser || l.browser === browser));
+    const findLink = (hostname: string, browser?: string, pid?: number) =>
+      liveLinks().find((l) => l.hostname === hostname && (!browser || l.browser === browser) && (!pid || l.info.pid === pid));
     try {
       if (parts[0] === "whoami") return ok({ name: key.name, admin: true, version: VERSION });
       if (parts[0] === "overview") {
@@ -388,7 +392,7 @@ export async function runGateway(args: string[]) {
           try {
             policy = await adminCall(ls[0], key, "host.policy");
           } catch {}
-          hosts.push({ hostname, browsers: ls.map((l) => ({ browser: l.browser, pid: l.info.pid, version: l.info.version, linkedAt: l.linkedAt, userAgent: l.info.extension?.userAgent })), policy });
+          hosts.push({ hostname, browsers: ls.map((l) => ({ browser: l.browser, label: l.label, pid: l.info.pid, version: l.info.version, linkedAt: l.linkedAt, userAgent: l.info.extension?.userAgent })), policy });
         }
         return ok({ version: VERSION, hosts, keys: loadKeys().length, mcpSessions: mcpSessions.size });
       }
@@ -412,7 +416,7 @@ export async function runGateway(args: string[]) {
           liveLinks().map(async (l) => {
             try {
               const r = await adminCall(l, key, "admin.tabs");
-              for (const t of r.tabs) out.push({ ...t, hostname: l.hostname, browser: l.browser });
+              for (const t of r.tabs) out.push({ ...t, hostname: l.hostname, browser: l.browser, label: l.label, pid: l.info.pid });
             } catch (e: any) {
               out.push({ hostname: l.hostname, browser: l.browser, error: String(e?.message ?? e) });
             }
@@ -421,7 +425,7 @@ export async function runGateway(args: string[]) {
         return ok({ tabs: out });
       }
       if (parts[0] === "tabs" && req.method === "POST" && (parts[1] === "close" || parts[1] === "keep")) {
-        const l = findLink(String(body.hostname), String(body.browser));
+        const l = findLink(String(body.hostname), String(body.browser), body.pid ? Number(body.pid) : undefined);
         if (!l) return bad(404, "browser not linked");
         return ok(await adminCall(l, key, parts[1] === "close" ? "admin.closeTab" : "admin.keepTab", { tab: Number(body.tab), keep: !!body.keep }));
       }

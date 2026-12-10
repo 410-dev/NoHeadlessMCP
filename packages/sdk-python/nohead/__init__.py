@@ -66,7 +66,7 @@ def discover() -> list[dict]:
             c = _Conn(path, timeout=3)
             h = c.call("host.hello")
             c.close()
-            out.append({"browser": h["browser"], "pid": h["pid"], "path": path, "version": h["version"]})
+            out.append({"browser": h["browser"], "label": h.get("label"), "pid": h["pid"], "path": path, "version": h["version"]})
         except (ConnectionRefusedError, FileNotFoundError):
             try:
                 os.unlink(path)
@@ -75,6 +75,19 @@ def discover() -> list[dict]:
         except Exception:
             pass
     return sorted(out, key=lambda b: -b["pid"])
+
+
+def select_browser(hosts: list, spec: Optional[str]):
+    """"chrome" | "firefox" | "chrome:main" | "main" — bare names prefer the unlabeled instance."""
+    if not spec:
+        return next((h for h in hosts if not h.get("label")), None)
+    if ":" in spec:
+        b, l = spec.split(":", 1)
+        return next((h for h in hosts if h["browser"] == b and (h.get("label") or "") == l), None)
+    same = [h for h in hosts if h["browser"] == spec]
+    if same:  # a bare name never falls back to a labeled instance
+        return next((h for h in same if not h.get("label")), None)
+    return next((h for h in hosts if h.get("label") == spec), None)
 
 
 class NoHead:
@@ -99,7 +112,7 @@ class NoHead:
         deadline = time.time() + self.wait
         while True:
             hosts = discover()
-            pick = next((h for h in hosts if not self.browser or h["browser"] == self.browser), None)
+            pick = select_browser(hosts, self.browser)
             if pick:
                 self._conn = _Conn(pick["path"])
                 self._conn.call("session.set", {"name": self.session, "persistent": self.persistent})

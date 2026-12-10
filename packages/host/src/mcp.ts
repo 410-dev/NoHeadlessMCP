@@ -89,6 +89,7 @@ export function buildServer(nh: Backend) {
       timeout,
       ttl_minutes: z.number().optional().describe("Idle TTL for this tab (default from policy, 30 min)"),
       keep: z.boolean().optional().describe("Exempt this tab from TTL/limits"),
+      window_state: z.enum(["normal", "minimized"]).optional().describe("State of a newly created dedicated window (minimized keeps it out of the user's way)"),
     },
     async (a) => json(await call("tabs.open", a)),
   );

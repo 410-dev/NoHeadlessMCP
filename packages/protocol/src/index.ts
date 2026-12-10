@@ -214,3 +214,17 @@ export function applyMediaFilter(items: MediaItem[], f: MediaFilter, pageUrl: st
   const page = out.slice(start, start + limit);
   return { items: page, total, next_cursor: start + limit < total ? start + limit : undefined };
 }
+
+/**
+ * Browser selector: "chrome" | "firefox" | "chrome:main" (browser + label) | "main" (label).
+ * A bare browser name prefers an unlabeled instance (the default profile), else any instance.
+ */
+export function selectBrowser<T extends { browser: string; label?: string | null }>(list: T[], spec?: string | null): T | undefined {
+  if (!spec) return list.find((b) => !b.label);
+  const [b, l] = spec.includes(":") ? spec.split(":", 2) : [spec, undefined];
+  if (l !== undefined) return list.find((x) => x.browser === b && (x.label ?? "") === l);
+  // a bare browser name never falls back to a labeled instance (e.g. the user's main profile)
+  const byBrowser = list.filter((x) => x.browser === b);
+  if (byBrowser.length) return byBrowser.find((x) => !x.label);
+  return list.find((x) => x.label === spec);
+}

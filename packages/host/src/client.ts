@@ -3,6 +3,7 @@ import net from "node:net";
 import { readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { SOCK_DIR } from "./config.js";
+import { selectBrowser } from "@nohead/protocol";
 
 export class NoHeadError extends Error {
   constructor(public code: string, message: string, public data?: any) {
@@ -91,6 +92,7 @@ export class HostConnection {
 
 export interface BrowserInfo {
   browser: string;
+  label?: string | null;
   path: string;
   pid: number;
   version: string;
@@ -113,7 +115,7 @@ export async function discover(): Promise<BrowserInfo[]> {
       try {
         await c.connect(1500);
         const h = await c.call("host.hello", {}, 3000);
-        out.push({ browser: h.browser, path, pid: h.pid, version: h.version, extension: h.extension });
+        out.push({ browser: h.browser, label: h.label ?? null, path, pid: h.pid, version: h.version, extension: h.extension });
       } catch (e: any) {
         if (e?.code === "ECONNREFUSED" || e?.code === "ENOENT") {
           try {
@@ -133,6 +135,7 @@ export interface NoHeadOptions {
   session?: string; // named session (persistent across reconnects)
   persistent?: boolean; // keep tabs owned after disconnect (default true for named sessions)
   waitMs?: number; // how long to wait for a browser to appear
+  hostPid?: number; // pick a specific native host (local mode)
   url?: string; // remote gateway, e.g. http://m1max.tailnet.ts.net:7333 (env NOHEAD_URL)
   apiKey?: string; // gateway API key (env NOHEAD_API_KEY)
 }
@@ -169,7 +172,7 @@ export class NoHead {
     const deadline = Date.now() + (this.opts.waitMs ?? 10000);
     for (;;) {
       const list = await discover();
-      const pick = this.browser ? list.find((b) => b.browser === this.browser) : list[0];
+      const pick = this.opts.hostPid ? list.find((b) => b.pid === this.opts.hostPid) : selectBrowser(list, this.browser);
       if (pick) {
         const c = await new HostConnection(pick.path).connect();
         c.hello = await c.call("host.hello");
@@ -179,7 +182,7 @@ export class NoHead {
         return c;
       }
       if (Date.now() > deadline) {
-        const avail = list.map((b) => b.browser).join(", ") || "none";
+        const avail = list.map((b) => (b.label ? `${b.browser}:${b.label}` : b.browser)).join(", ") || "none";
         throw new NoHeadError("no_browser", `no connected browser${this.browser ? ` for "${this.browser}"` : ""} (available: ${avail}). Is the NoHeadless extension installed and the native host registered (nohead install)?`);
       }
       await new Promise((r) => setTimeout(r, 500));

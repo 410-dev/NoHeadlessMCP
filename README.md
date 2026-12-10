@@ -97,6 +97,30 @@ Each HTTP MCP session gets its own browser session, with its own window and tabs
 
 A typical agent loop: `tab_open`, then `snapshot` (to get `[ref=e12]`), then `click`/`type` with that ref, then `snapshot` again. Page content comes back wrapped in `<untrusted-page-content>`.
 
+## Several profiles / browsers: labels
+
+Each extension instance can carry a **label**, e.g. to use your logged-in main Chrome profile for some jobs and a separate dev profile for everything else:
+
+```bash
+nohead status                                  # chrome  pid 4142 … / chrome:main  pid 4649 …
+nohead label main --host-pid 4649              # label the instance served by that native host
+```
+
+* Select a labeled instance with `chrome:main` in any of these places:
+  * `--browser chrome:main`
+  * the `X-Nohead-Browser` header
+  * `?browser=chrome:main` on `/mcp`
+  * `NoHead(browser="chrome:main")`
+* A bare `chrome` only ever selects an **unlabeled** instance. It never falls back to a labeled one, so tests and generic agents can't wander into your main profile.
+* Labels are stored per profile and survive restarts.
+
+**Notes for real profiles:**
+
+* **Tab groups.** Chrome saves tab groups to the bookmarks bar ("saved tab groups"), so agent tab groups are **off by default** (`tabGroups: false`).
+* **Minimized windows.** Pass `tab_open {window_state: "minimized"}` to open the agent's window minimized, so it stays out of your way. Pages still load and can be read, and Chrome screenshots still work through CDP.
+* **Keep a window open (macOS).** Chrome unloads a profile shortly after its **last window closes**, which disconnects that profile's extension. Keep at least one window of each profile you use open; a minimized one is fine.
+* **"Ask where to save".** If the profile has this setting on, the browser download path can't run unattended. NoHeadless detects the prompt, cancels it and returns an error; use `method: "fetch"` for such profiles.
+
 ## Tab lifetime (TTL)
 
 Agent tabs don't pile up:
@@ -210,6 +234,7 @@ The file is reloaded automatically when it changes.
 | `tabTtl.orphanedMinutes` | `5` | TTL for tabs whose session ended |
 | `tabTtl.maxTabsPerSession` | `30` | above this, the least-recently-used tab of the session is closed |
 | `tabTtl.maxLifetimeMinutes` | `0` (off) | hard cap on a tab's age |
+| `tabGroups` | `false` | group agent tabs (Chrome saves groups to the bookmarks bar, hence off) |
 | `closeTabsOnSessionEnd` | `false` | close a session's tabs when its client disconnects (otherwise they become *orphaned*, and any session can claim them) |
 | `audit` | `true` | append every call to `~/.nohead/audit.log` |
 

@@ -129,7 +129,7 @@ export async function runNativeHost(argv: string[]) {
   function pushPolicy() {
     if (!extHello) return;
     const p = loadPolicy();
-    send({ type: "policy", policy: { allowUserTabs: p.allowUserTabs, tabTtl: p.tabTtl } });
+    send({ type: "policy", policy: { allowUserTabs: p.allowUserTabs, tabTtl: p.tabTtl, tabGroups: p.tabGroups } });
   }
   watchFile(CONFIG_PATH, { interval: 2000 }, () => pushPolicy());
 
@@ -144,7 +144,7 @@ export async function runNativeHost(argv: string[]) {
         reject(new HostError(ErrorCodes.TIMEOUT, `extension did not answer ${method} in ${t}ms`));
       }, t);
       pending.set(id, { resolve, reject, timer });
-      send({ type: "req", id, session, method, params, policy: { allowUserTabs: policy.allowUserTabs, tabTtl: policy.tabTtl } });
+      send({ type: "req", id, session, method, params, policy: { allowUserTabs: policy.allowUserTabs, tabTtl: policy.tabTtl, tabGroups: policy.tabGroups } });
     });
   }
 
@@ -220,7 +220,7 @@ export async function runNativeHost(argv: string[]) {
     sock.setKeepAlive(true, 15000);
     sock.on("connect", () => {
       linkBackoff = 2000;
-      lsend({ t: "hello", token: g.token, browser, pid: process.pid, version: VERSION, extension: extHello, hostname: hostname() });
+      lsend({ t: "hello", token: g.token, browser, label: extHello?.label ?? null, pid: process.pid, version: VERSION, extension: extHello, hostname: hostname() });
       log("gateway link connected", g.url);
     });
     sock.on("data", (d: string) => {
@@ -286,7 +286,7 @@ export async function runNativeHost(argv: string[]) {
     }
     switch (method) {
       case "host.hello":
-        return { browser, version: VERSION, extension: extHello, pid: process.pid, socket: sockPath, session: c.session, hostname: hostname() };
+        return { browser, label: extHello?.label ?? null, version: VERSION, extension: extHello, pid: process.pid, socket: sockPath, session: c.session, hostname: hostname() };
       case "host.policy":
         return policy;
       case "host.setPolicy": {
@@ -308,6 +308,7 @@ export async function runNativeHost(argv: string[]) {
         return { session: c.session, persistent: c.persistent };
       case "media.download":
         return mediaDownload(c, params);
+      case "ext.setLabel":
       case "admin.tabs":
       case "admin.closeTab":
       case "admin.keepTab":

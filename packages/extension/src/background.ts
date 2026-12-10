@@ -206,7 +206,7 @@ function connect() {
     updateBadge();
     scheduleReconnect();
   });
-  post({ type: "hello", browser: BROWSER, version: VERSION, userAgent: navigator.userAgent, extensionId: api.runtime.id });
+  api.storage.local.get("nhLabel").then((r: any) => post({ type: "hello", browser: BROWSER, version: VERSION, userAgent: navigator.userAgent, extensionId: api.runtime.id, label: r?.nhLabel || null }), () => post({ type: "hello", browser: BROWSER, version: VERSION, userAgent: navigator.userAgent, extensionId: api.runtime.id, label: null }));
   connected = true;
   backoff = 1000;
   updateBadge();
@@ -558,7 +558,8 @@ async function trustedReady(tabId: number, p: any) {
   return true;
 }
 async function groupTab(tab: any) {
-  if (IS_FIREFOX || !api.tabGroups || !api.tabs.group) return;
+  // off by default: Chrome saves tab groups to the bookmarks bar ("saved tab groups")
+  if (!lastPolicy?.tabGroups || IS_FIREFOX || !api.tabGroups || !api.tabs.group) return;
   try {
     let gid = groupByWindow.get(tab.windowId);
     if (gid !== undefined) {
@@ -648,6 +649,18 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
   switch (method) {
     case "ping":
       return { pong: true, browser: BROWSER };
+    case "ext.setLabel": {
+      const label = p.label ? String(p.label).trim() : "";
+      if (label && !/^[\w.-]{1,32}$/.test(label)) throw new RpcError(ErrorCodes.BAD_PARAMS, "label must match [A-Za-z0-9_.-]{1,32}");
+      await api.storage.local.set({ nhLabel: label || null });
+      // reconnect so the native host (and gateway link) restart with the new label
+      setTimeout(() => {
+        try { port?.disconnect(); } catch {}
+        port = null;
+        connect();
+      }, 200);
+      return { label: label || null, reconnecting: true };
+    }
     case "dev.reload":
       setTimeout(() => api.runtime.reload(), 100);
       return { reloading: true };
@@ -679,11 +692,15 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       const evicted = await enforceCap(session, 1);
       let wid = where === "dedicated" ? await agentWindow(session) : null;
       if (where === "dedicated" && wid === null) {
+        const minimized = p.window_state === "minimized";
         const w = await api.windows.create({ url, focused: false, ...(IS_FIREFOX ? {} : { width: 1280, height: 900 }) });
+        // Chrome ignores state:"minimized" at creation on macOS: minimize right after
+        if (minimized) await api.windows.update(w.id, { state: "minimized" }).catch(() => {});
         agentWindows.set(session, w.id);
         tab = w.tabs?.[0] ?? (await api.tabs.query({ windowId: w.id }))[0];
       } else {
         tab = await api.tabs.create({ url, active: p.active ?? where === "dedicated", ...(wid !== null ? { windowId: wid } : {}) });
+        if (wid !== null && p.window_state === "minimized") await api.windows.update(wid, { state: "minimized" }).catch(() => {});
       }
       setOwner(tab.id, session, { ...(p.keep ? { keep: true } : {}), ...(p.ttl_minutes ? { ttl: Number(p.ttl_minutes) } : {}) });
       current.set(session, tab.id);
@@ -1082,8 +1099,14 @@ async function mediaFetch(p: any) {
 async function browserDownload(p: any) {
   const id = await api.downloads.download({ url: p.url, filename: p.filename, conflictAction: "uniquify", saveAs: false });
   const deadline = Date.now() + (p.timeout ?? 600000);
+  const started = Date.now();
   while (Date.now() < deadline) {
     const [item] = await api.downloads.search({ id });
+    // no target file yet after a while = the browser is asking where to save (profile setting)
+    if (item && item.state === "in_progress" && !item.filename && Date.now() - started > 8000) {
+      await api.downloads.cancel(id).catch(() => {});
+      throw new RpcError(ErrorCodes.UNSUPPORTED, "the browser is asking where to save each download (profile setting 'Ask where to save'); use method 'fetch' or turn that setting off", { savePrompt: true });
+    }
     if (item?.state === "complete") return { path: item.filename, bytes: item.fileSize ?? item.bytesReceived, mime: item.mime, id };
     if (item?.state === "interrupted") throw new RpcError(ErrorCodes.INTERNAL, `download interrupted: ${item.error}`);
     await sleep(300);

@@ -49,7 +49,7 @@ Most `page.*` methods accept these:
 | `tabs.cleanup` | `mode: all\|idle`, `idle_minutes?`, `include_kept?` | Closes this session's tabs now. Returns `{closed}`. |
 | `tabs.sweep` | – | Runs the TTL sweep now. Returns `{closed:[{tab,reason}]}`. It also runs every 20 s. |
 
-`tabs.open` also accepts `ttl_minutes` and `keep`. Its result includes `evicted` when the per-session limit closed older tabs.
+`tabs.open` also accepts `ttl_minutes`, `keep` and `window_state: normal|minimized` (for the session's dedicated window). Its result includes `evicted` when the per-session limit closed older tabs.
 
 Agent tabs in `tabs.list` carry four extra fields:
 
@@ -150,3 +150,11 @@ Result: `{dir, ok, failed, results:[{url, ok, path?, bytes?, mime?, method?, err
 | method | |
 |---|---|
 | `dev.reload` | Reloads the extension from disk. The host restarts, so clients reconnect automatically. |
+
+## Labels
+
+| method | params | |
+|---|---|---|
+| `ext.setLabel` | `label` (empty to clear) | Sets this extension instance's label. Admin only. The native host restarts with the new label. |
+
+Browser selectors are `chrome`, `firefox`, `chrome:<label>`, or `<label>`. A bare browser name only matches unlabeled instances.

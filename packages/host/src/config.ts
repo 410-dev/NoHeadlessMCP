@@ -20,6 +20,7 @@ export interface Policy {
   blockedExtensions: string[];
   closeTabsOnSessionEnd: boolean;
   audit: boolean;
+  tabGroups: boolean;
   tabTtl: { enabled: boolean; idleMinutes: number; orphanedMinutes: number; maxLifetimeMinutes: number; maxTabsPerSession: number };
 }
 
@@ -35,6 +36,7 @@ export const DEFAULT_POLICY: Policy = {
   blockedExtensions: ["exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "jar", "app", "pkg", "command", "sh"],
   closeTabsOnSessionEnd: false,
   audit: true,
+  tabGroups: false,
   tabTtl: { enabled: true, idleMinutes: 30, orphanedMinutes: 5, maxLifetimeMinutes: 0, maxTabsPerSession: 30 },
 };
 
@@ -119,7 +121,7 @@ export function updatePolicy(patch: any): Policy {
       out[k] = patch[k].map((x: string) => x.trim()).filter(Boolean);
     }
   };
-  for (const k of ["allowUserTabs", "allowEvaluate", "closeTabsOnSessionEnd", "audit"]) bool(k);
+  for (const k of ["allowUserTabs", "allowEvaluate", "closeTabsOnSessionEnd", "audit", "tabGroups"]) bool(k);
   for (const k of ["allowedDomains", "blockedDomains", "blockedExtensions"]) strs(k);
   for (const k of ["maxDownloadBytes", "fetchMaxBytes"]) num(out, patch, k);
   num(out, patch, "maxConcurrentDownloads", 1);

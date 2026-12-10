@@ -107,6 +107,7 @@ tr:last-child td{border-bottom:0}
           <label class="chk"><input type="checkbox" name="allowUserTabs"><span>사용자 탭 접근 허용<small>끄면 에이전트는 자기가 연 탭과 팝업에서 허용된 탭만 다룹니다.</small></span></label>
           <label class="chk"><input type="checkbox" name="allowEvaluate"><span>JavaScript 실행(evaluate) 허용<small>페이지에서 임의 코드를 실행할 수 있게 됩니다.</small></span></label>
           <label class="chk"><input type="checkbox" name="closeTabsOnSessionEnd"><span>세션 종료 시 탭 즉시 닫기<small>끄면 고아 탭이 되어 고아 탭 TTL 후 닫힙니다.</small></span></label>
+          <label class="chk"><input type="checkbox" name="tabGroups"><span>Chrome 탭 그룹 사용<small>Chrome 은 탭 그룹을 북마크 바에 자동 저장하므로 기본은 꺼짐입니다.</small></span></label>
           <label class="chk"><input type="checkbox" name="audit"><span>감사 로그 기록<small>브라우저 머신의 ~/.nohead/audit.log</small></span></label>
         </div>
         <div class="card">
@@ -284,15 +285,15 @@ tr:last-child td{border-bottom:0}
     const rows = tabs.filter((t) => !t.error).sort((a, b) => (a.expires_at || "9") < (b.expires_at || "9") ? -1 : 1).map((t) => {
       const exp = t.keep ? `<span class="pill gray">고정</span>` : t.expires_at ? (() => { const m = (new Date(t.expires_at) - Date.now()) / 60000; return `<span class="pill ${m < 5 ? "warn" : "ok"}">${esc(rel(t.expires_at))}</span>`; })() : `<span class="pill gray">TTL 꺼짐</span>`;
       const owner = t.owner === "(orphaned)" ? `<span class="pill warn">고아</span>` : `<span class="mono">${esc(t.owner)}</span>`;
-      const data = `data-h="${esc(t.hostname)}" data-b="${esc(t.browser)}" data-t="${esc(t.id)}"`;
-      return `<tr><td><span class="pill">${esc(t.browser)}</span><div class="muted" style="font-size:12px">${esc(t.hostname)}</div></td><td><div class="ellip" title="${esc(t.title)}">${esc(t.title || "(제목 없음)")}</div><div class="ellip muted mono" title="${esc(t.url)}">${esc(t.url)}</div></td><td>${owner}</td><td class="muted">${esc(rel(t.last_used))}</td><td>${exp}</td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-act="keep" data-keep="${t.keep ? 0 : 1}" ${data}>${t.keep ? "고정 해제" : "고정"}</button><button class="btn sm danger" data-act="close" ${data}>닫기</button></td></tr>`;
+      const data = `data-h="${esc(t.hostname)}" data-b="${esc(t.browser)}" data-p="${esc(t.pid)}" data-t="${esc(t.id)}"`;
+      return `<tr><td><span class="pill">${esc(t.browser)}${t.label ? ":" + esc(t.label) : ""}</span><div class="muted" style="font-size:12px">${esc(t.hostname)}</div></td><td><div class="ellip" title="${esc(t.title)}">${esc(t.title || "(제목 없음)")}</div><div class="ellip muted mono" title="${esc(t.url)}">${esc(t.url)}</div></td><td>${owner}</td><td class="muted">${esc(rel(t.last_used))}</td><td>${exp}</td><td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-act="keep" data-keep="${t.keep ? 0 : 1}" ${data}>${t.keep ? "고정 해제" : "고정"}</button><button class="btn sm danger" data-act="close" ${data}>닫기</button></td></tr>`;
     });
     const errs = tabs.filter((t) => t.error).map((t) => `<tr><td colspan="6" style="color:var(--danger)">${esc(t.hostname)} / ${esc(t.browser)}: ${esc(t.error)}</td></tr>`);
     $("#tabsTbl").innerHTML = rows.length || errs.length ? `<tr><th>브라우저</th><th>페이지</th><th>세션</th><th>마지막 사용</th><th>만료</th><th></th></tr>` + rows.join("") + errs.join("") : `<tr><td class="empty">에이전트 탭이 없습니다.</td></tr>`;
   }
   $("#tabsTbl").onclick = async (e) => {
     const b = e.target.closest("button[data-act]"); if (!b) return;
-    const body = { hostname: b.dataset.h, browser: b.dataset.b, tab: Number(b.dataset.t), keep: b.dataset.keep === "1" };
+    const body = { hostname: b.dataset.h, browser: b.dataset.b, pid: Number(b.dataset.p), tab: Number(b.dataset.t), keep: b.dataset.keep === "1" };
     try { await api("tabs/" + b.dataset.act, { method: "POST", body }); toast(b.dataset.act === "close" ? "탭을 닫았습니다" : body.keep ? "고정했습니다" : "고정을 해제했습니다"); loadTabs(); }
     catch (err) { if (err.message !== "auth") toast(err.message, true); }
   };

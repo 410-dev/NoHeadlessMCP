@@ -161,9 +161,9 @@ try {
     const l = await adm("tabs").then((r) => r.json());
     const t = l.tabs.find((x) => x.id === id);
     assert(t && t.owner === `t-a-${suffix}/admintest` && t.expires_at, JSON.stringify(t));
-    const k = await adm("tabs/keep", "POST", { hostname: t.hostname, browser: "chrome", tab: id, keep: true }).then((r) => r.json());
+    const k = await adm("tabs/keep", "POST", { hostname: t.hostname, browser: "chrome", pid: t.pid, tab: id, keep: true }).then((r) => r.json());
     assert(k.tab.keep === true, JSON.stringify(k));
-    const c = await adm("tabs/close", "POST", { hostname: t.hostname, browser: "chrome", tab: id }).then((r) => r.json());
+    const c = await adm("tabs/close", "POST", { hostname: t.hostname, browser: "chrome", pid: t.pid, tab: id }).then((r) => r.json());
     assert(c.closed === id, JSON.stringify(c));
     const s2 = await rpc(kA, "page.snapshot", { tab: id }, h).then((r) => r.json());
     assert(/expired|not found/.test(s2.error?.message), JSON.stringify(s2));

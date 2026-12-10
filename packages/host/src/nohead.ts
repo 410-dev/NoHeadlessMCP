@@ -122,12 +122,12 @@ async function main() {
     const l: any[] = process.env.NOHEAD_URL ? await new NoHead().listBrowsers() : await discover();
     if (process.env.NOHEAD_URL) console.log(`(via gateway ${process.env.NOHEAD_URL})`);
     if (!l.length) console.log("no browsers connected (is the extension loaded and `nohead install` done?)");
-    for (const b of l) console.log(`${b.browser}\tpid ${b.pid}\text ${b.extension?.version ?? "?"}\t${b.path ?? "remote"}`);
+    for (const b of l) console.log(`${b.browser}${b.label ? ":" + b.label : ""}\tpid ${b.pid}\text ${b.extension?.version ?? "?"}\t${b.path ?? "remote"}`);
     return;
   }
 
   const { pos, flags } = parse(argv.slice(1));
-  const nh = new NoHead({ browser: flags.browser as string, session: (flags.session as string) ?? process.env.NOHEAD_SESSION ?? "cli", persistent: true });
+  const nh = new NoHead({ browser: flags.browser as string, session: (flags.session as string) ?? process.env.NOHEAD_SESSION ?? "cli", persistent: true, hostPid: num(flags["host-pid"]) });
   const tab = num(flags.tab);
   const base: any = tab !== undefined ? { tab } : {};
   const out = (o: any) => console.log(typeof o === "string" ? o : JSON.stringify(o, null, 2));
@@ -227,6 +227,9 @@ async function main() {
       }
       case "call":
         out(await nh.call(pos[0], pos[1] ? JSON.parse(pos[1]) : {}));
+        break;
+      case "label":
+        out(await nh.call("ext.setLabel", { label: pos[0] ?? "" }));
         break;
       case "reload-extension":
         out(await nh.call("dev.reload", {}));

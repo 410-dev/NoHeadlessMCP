@@ -7,7 +7,8 @@ from nohead import NoHead, discover  # noqa: E402
 srv = subprocess.Popen(["node", os.path.join(ROOT, "tests/fixtures/server.mjs"), "8797"], stdout=subprocess.DEVNULL)
 time.sleep(1)
 try:
-    browsers = [b["browser"] for b in discover()]
+    # only unlabeled instances: labeled ones (e.g. chrome:main = the user's own profile) are never used by tests
+    browsers = sorted({b["browser"] for b in discover() if not b.get("label")})
     assert browsers, "no browsers connected"
     for b in browsers:
         with NoHead(browser=b, session=f"py-smoke-{b}") as nh:
