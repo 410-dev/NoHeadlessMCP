@@ -81,12 +81,31 @@ export function buildServer(nh: Backend) {
   tool("tabs_list", "List tabs this session may use (its own tabs, orphaned agent tabs, and user-granted tabs).", { all: z.boolean().optional().describe("Include all user tabs when policy allows") }, async (a) => json(await call("tabs.list", a)));
   tool(
     "tab_open",
-    "Open a new agent-owned tab (in a dedicated NoHeadless window by default) and make it current.",
-    { url: z.string().optional(), window: z.enum(["dedicated", "current"]).optional(), wait: z.enum(["load", "none"]).optional(), timeout },
+    "Open a new agent-owned tab (in a dedicated NoHeadless window by default) and make it current. Agent tabs auto-close after being idle (TTL, default 30 min) and each session keeps at most 30 tabs (least recently used are closed).",
+    {
+      url: z.string().optional(),
+      window: z.enum(["dedicated", "current"]).optional(),
+      wait: z.enum(["load", "none"]).optional(),
+      timeout,
+      ttl_minutes: z.number().optional().describe("Idle TTL for this tab (default from policy, 30 min)"),
+      keep: z.boolean().optional().describe("Exempt this tab from TTL/limits"),
+    },
     async (a) => json(await call("tabs.open", a)),
   );
   tool("tab_close", "Close a tab owned by this session.", { tab }, async (a) => json(await call("tabs.close", a)));
   tool("tab_focus", "Bring a tab to the front (activates it and focuses its window).", { tab }, async (a) => json(await call("tabs.focus", a)));
+  tool(
+    "tab_keep",
+    "Change a tab's lifetime: keep=true exempts it from TTL/limits, ttl_minutes sets its idle TTL (null = policy default).",
+    { tab, keep: z.boolean().optional(), ttl_minutes: z.number().nullable().optional() },
+    async (a) => json(await call("tabs.keep", a)),
+  );
+  tool(
+    "tabs_cleanup",
+    "Close this session's tabs now: mode=all closes every tab (except kept unless include_kept), or idle_minutes closes tabs idle longer than that.",
+    { mode: z.enum(["all", "idle"]).optional(), idle_minutes: z.number().optional(), include_kept: z.boolean().optional() },
+    async (a) => json(await call("tabs.cleanup", a)),
+  );
   tool("tab_claim", "Take ownership of an orphaned agent tab or a user tab the user has granted.", { tab: z.number().int() }, async (a) => json(await call("tabs.claim", a)));
   tool("navigate", "Navigate the current tab to a URL and wait for load.", { url: z.string(), tab, wait: z.enum(["load", "none"]).optional(), timeout }, async (a) => json(await call("page.navigate", a)));
   tool("back", "Go back in history.", { tab }, async (a) => json(await call("page.back", a)));

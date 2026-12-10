@@ -11,9 +11,14 @@ for i in 1 2 3 4 5 6 7 8 9 10; do docker exec noheadless-gateway node -e "fetch(
 TOKEN=$(docker exec noheadless-gateway node /app/nohead.mjs gateway link-token)
 node packages/host/dist/nohead.mjs link set tcp://127.0.0.1:${NOHEAD_LINK_PORT:-7334} "$TOKEN" >/dev/null
 for b in chrome firefox; do node packages/host/dist/nohead.mjs reload-extension --browser $b >/dev/null 2>&1 || true; done
-if [ "$(docker exec noheadless-gateway node /app/nohead.mjs gateway keys list)" = "[]" ]; then
+KEYS=$(docker exec noheadless-gateway node /app/nohead.mjs gateway keys list)
+if [ "$KEYS" = "[]" ]; then
   echo "Creating first API key 'default':"
   docker exec noheadless-gateway node /app/nohead.mjs gateway keys add default
 fi
+if ! echo "$KEYS" | grep -q '"admin": true'; then
+  echo "Creating admin key 'admin' (for the web UI at /admin):"
+  docker exec noheadless-gateway node /app/nohead.mjs gateway keys add admin --admin
+fi
 DNS=$(tailscale status --self --json 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || echo "$TS_IP")
-echo "Gateway: http://$DNS:${NOHEAD_PORT:-7333}  (MCP: /mcp, RPC: /v1/rpc, health: /health)"
+echo "Gateway: http://$DNS:${NOHEAD_PORT:-7333}  (admin UI: /admin, MCP: /mcp, RPC: /v1/rpc, health: /health)"

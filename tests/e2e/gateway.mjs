@@ -120,6 +120,71 @@ try {
     const h = await fetch(`${URL_}/health`).then((r) => r.json());
     assert(!h.browsers.includes("evil"), "evil linked");
   });
+  // ---------------- admin UI / API
+  const kAdm = addKey(`t-adm-${suffix}`, "--admin");
+  const adm = (path, method = "GET", body) => fetch(`${URL_}/admin/api/${path}`, { method, headers: { authorization: `Bearer ${kAdm}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  await test("admin UI page served", async () => {
+    const r = await fetch(`${URL_}/admin/`);
+    const t = await r.text();
+    assert(r.status === 200 && t.includes("NoHeadless 관리") && r.headers.get("content-security-policy"), "admin page");
+  });
+  await test("admin API requires admin key", async () => {
+    assert((await fetch(`${URL_}/admin/api/overview`, { headers: { authorization: `Bearer ${kA}` } })).status === 403, "non-admin allowed");
+    assert((await fetch(`${URL_}/admin/api/overview`)).status === 401, "anon allowed");
+    const r = await rpc(kA, "host.setPolicy", { allowEvaluate: true }).then((r) => r.json());
+    assert(r.error?.data?.code === "policy_denied", "setPolicy via rpc not blocked");
+  });
+  let host;
+  await test("admin overview", async () => {
+    const o = await adm("overview").then((r) => r.json());
+    host = o.hosts[0];
+    assert(host && host.browsers.length >= 1 && host.policy?.tabTtl, JSON.stringify(o).slice(0, 300));
+  });
+  await test("admin policy update + validation", async () => {
+    const path = `hosts/${encodeURIComponent(host.hostname)}/policy`;
+    const before = await adm(path).then((r) => r.json());
+    try {
+      const r = await adm(path, "PUT", { policy: { tabTtl: { idleMinutes: 31 }, blockedDomains: ["evil.example"] } }).then((r) => r.json());
+      assert(r.tabTtl.idleMinutes === 31 && r.tabTtl.maxTabsPerSession === before.tabTtl.maxTabsPerSession && r.blockedDomains.includes("evil.example"), JSON.stringify(r).slice(0, 300));
+      const bad = await adm(path, "PUT", { policy: { tabTtl: { idleMinutes: -1 } } });
+      assert(bad.status === 400, "negative accepted: " + bad.status);
+      const nav = await rpc(kA, "tabs.open", { url: "https://evil.example/" }, { "x-nohead-browser": "chrome" }).then((r) => r.json());
+      assert(nav.error?.data?.code === "policy_denied", "blockedDomains not enforced");
+    } finally {
+      await adm(path, "PUT", { policy: { tabTtl: before.tabTtl, blockedDomains: before.blockedDomains } });
+    }
+  });
+  await test("admin tabs: list / keep / close", async () => {
+    const h = { "x-nohead-session": "admintest", "x-nohead-browser": "chrome" };
+    const o = await rpc(kA, "tabs.open", { url: `${base}/page2.html` }, h).then((r) => r.json());
+    const id = o.result.tab.id;
+    const l = await adm("tabs").then((r) => r.json());
+    const t = l.tabs.find((x) => x.id === id);
+    assert(t && t.owner === `t-a-${suffix}/admintest` && t.expires_at, JSON.stringify(t));
+    const k = await adm("tabs/keep", "POST", { hostname: t.hostname, browser: "chrome", tab: id, keep: true }).then((r) => r.json());
+    assert(k.tab.keep === true, JSON.stringify(k));
+    const c = await adm("tabs/close", "POST", { hostname: t.hostname, browser: "chrome", tab: id }).then((r) => r.json());
+    assert(c.closed === id, JSON.stringify(c));
+    const s2 = await rpc(kA, "page.snapshot", { tab: id }, h).then((r) => r.json());
+    assert(/expired|not found/.test(s2.error?.message), JSON.stringify(s2));
+    assert((await adm("sweep", "POST", {})).status === 200, "sweep");
+  });
+  await test("admin keys: create / use / revoke / self-protect", async () => {
+    const c = await adm("keys", "POST", { name: `t-ui-${suffix}`, browsers: ["chrome"] }).then((r) => r.json());
+    assert(c.key?.startsWith("nhk_") && c.browsers?.[0] === "chrome", JSON.stringify(c));
+    assert((await fetch(`${URL_}/v1/browsers`, { headers: { authorization: `Bearer ${c.key}` } })).status === 200, "new key rejected");
+    const list = await adm("keys").then((r) => r.json());
+    assert(list.keys.some((k) => k.name === `t-ui-${suffix}` && !k.hash), "list");
+    assert((await adm("keys", "POST", { name: "bad name!" })).status === 400, "bad name accepted");
+    assert((await adm(`keys/t-ui-${suffix}`, "DELETE")).status === 200, "delete");
+    assert((await fetch(`${URL_}/v1/browsers`, { headers: { authorization: `Bearer ${c.key}` } })).status === 401, "revoked key works");
+    assert((await adm(`keys/t-adm-${suffix}`, "DELETE")).status === 400, "self revoke allowed");
+  });
+  await test("admin access log", async () => {
+    const r = await adm("access").then((r) => r.json());
+    assert(r.entries.length > 5 && r.entries.some((e) => e.status === 401), "access log");
+  });
+  try { revoke(`t-adm-${suffix}`); } catch {}
 } finally {
   for (const n of [`t-a-${suffix}`, `t-chrome-${suffix}`]) try { revoke(n); } catch {}
   server.close();

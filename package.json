@@ -7,6 +7,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "install:hosts": "node packages/host/dist/nohead.mjs install",
     "test:e2e": "node tests/e2e/run.mjs",
+    "test:ttl": "node tests/e2e/ttl.mjs",
+    "test:gateway": "node tests/e2e/gateway.mjs",
     "fixtures": "node tests/fixtures/server.mjs"
   },
   "devDependencies": {

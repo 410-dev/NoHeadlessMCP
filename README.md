@@ -88,7 +88,7 @@ Each HTTP MCP session gets its own browser session, with its own window and tabs
 | Area | Tools |
 |---|---|
 | Browsers | `browsers_list`, `browser_select` |
-| Tabs | `tabs_list`, `tab_open`, `tab_close`, `tab_focus`, `tab_claim` |
+| Tabs | `tabs_list`, `tab_open` (`ttl_minutes`, `keep`), `tab_close`, `tab_focus`, `tab_claim`, `tab_keep`, `tabs_cleanup` |
 | Navigation | `navigate`, `back`, `forward`, `reload`, `wait_for` |
 | Read | `snapshot`, `get_content` (markdown/text/links), `get_html` (rendered/source, strip, shadow DOM, iframes, save_to), `screenshot` (viewport/element/full page) |
 | Act | `click`, `type`, `fill_form`, `press_key`, `select_option`, `hover`, `scroll` |
@@ -96,6 +96,20 @@ Each HTTP MCP session gets its own browser session, with its own window and tabs
 | Media | `list_media`, `download_media` |
 
 A typical agent loop: `tab_open`, then `snapshot` (to get `[ref=e12]`), then `click`/`type` with that ref, then `snapshot` again. Page content comes back wrapped in `<untrusted-page-content>`.
+
+## Tab lifetime (TTL)
+
+Agent tabs don't pile up:
+
+* **Idle TTL.** A tab is closed after 30 minutes without agent calls. The clock restarts when an agent uses the tab or the user activates it.
+* **Orphaned tabs.** Tabs whose session ended are closed after 5 minutes.
+* **Per-session limit.** Each session keeps at most 30 tabs. Above that, the least recently used tab is evicted (`tab_open` reports these as `evicted`).
+* **Tab info.** `tabs_list` shows `expires_at` for each tab.
+* **Exemptions.** `tab_open {keep:true}` or `tab_keep` exempts a tab, and `ttl_minutes` overrides its TTL.
+* **Errors.** Calls on an expired tab fail with `tab N expired (TTL: …)`.
+* **Manual cleanup.** `tabs_cleanup` closes this session's tabs now.
+
+Ownership and TTL state persist across extension reloads. Tune the values in `tabTtl` (config) or in the gateway admin UI.
 
 ## Share over Tailscale (gateway, Docker)
 
@@ -105,6 +119,14 @@ A typical agent loop: `tab_open`, then `snapshot` (to get `[ref=e12]`), then `cl
 * Native hosts link into it over a loopback-only port.
 * Remote agents use `claude mcp add --transport http noheadless http://<machine>.<tailnet>.ts.net:7333/mcp --header "Authorization: Bearer nhk_..."`.
 * Scripts can set `NOHEAD_URL` and `NOHEAD_API_KEY` to use the gateway.
+
+The gateway also serves an **admin web UI** at `/admin` (admin API key). It has five pages:
+
+* an overview of linked browsers
+* a policy and TTL editor, which writes the browser machine's config
+* the agent tabs, with their expiry and keep/close actions
+* API key management (create, restrict to a browser, admin, revoke)
+* the access log
 
 See [docs/GATEWAY.md](docs/GATEWAY.md).
 
@@ -183,6 +205,11 @@ The file is reloaded automatically when it changes.
 | `maxDownloadBytes` / `fetchMaxBytes` | 2 GB / 50 MB | size limits / the cutoff for the fetch path vs the browser download path |
 | `maxConcurrentDownloads` | 4 | |
 | `blockedExtensions` | exe, msi, pkg, app, sh, … | refused download types |
+| `tabTtl.enabled` | `true` | auto-close agent tabs (user tabs are never touched) |
+| `tabTtl.idleMinutes` | `30` | close an agent tab after this long without agent calls (or the user viewing it) |
+| `tabTtl.orphanedMinutes` | `5` | TTL for tabs whose session ended |
+| `tabTtl.maxTabsPerSession` | `30` | above this, the least-recently-used tab of the session is closed |
+| `tabTtl.maxLifetimeMinutes` | `0` (off) | hard cap on a tab's age |
 | `closeTabsOnSessionEnd` | `false` | close a session's tabs when its client disconnects (otherwise they become *orphaned*, and any session can claim them) |
 | `audit` | `true` | append every call to `~/.nohead/audit.log` |
 
@@ -200,7 +227,8 @@ The file is reloaded automatically when it changes.
 pnpm test:e2e                     # both connected browsers (needs Chrome + Firefox with the extension)
 node tests/e2e/run.mjs --browser chrome --only media
 python3 -I tests/e2e/python_smoke.py
-NOHEAD_URL=http://<gw>:7333 node tests/e2e/gateway.mjs   # gateway auth/isolation tests
+node tests/e2e/ttl.mjs                                   # tab TTL / cap / persistence
+NOHEAD_URL=http://<gw>:7333 node tests/e2e/gateway.mjs   # gateway auth/isolation/admin tests
 ```
 
 The suite starts a local fixture server and drives the real browsers over MCP. It has 37 tests per browser, covering:

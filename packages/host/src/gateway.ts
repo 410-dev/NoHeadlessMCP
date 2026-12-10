@@ -15,6 +15,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { VERSION } from "@nohead/protocol";
 import { buildServer, type Backend } from "./mcp.js";
 import { NoHeadError } from "./client.js";
+import { ADMIN_HTML } from "./admin-ui.js";
 
 const DATA = process.env.NOHEAD_DATA || join(homedir(), ".nohead", "gateway");
 const KEYS_PATH = join(DATA, "keys.json");
@@ -29,6 +30,7 @@ interface ApiKey {
   prefix: string;
   created: string;
   browsers?: string[]; // restrict to these browsers
+  admin?: boolean; // may use the admin UI / API
 }
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 function loadKeys(): ApiKey[] {
@@ -70,6 +72,27 @@ const access = (e: any) => {
   } catch {}
 };
 
+function createKey(name: string, browsers?: string[], admin = false) {
+  const keys = loadKeys();
+  if (!name || !/^[\w.-]{1,40}$/.test(name)) throw new Error("key name must match [A-Za-z0-9_.-]{1,40}");
+  if (keys.some((k) => k.name === name)) throw new Error(`key "${name}" already exists`);
+  const b = browsers?.map((x) => x.trim()).filter(Boolean);
+  if (b?.some((x) => !["chrome", "firefox"].includes(x))) throw new Error("browsers must be chrome and/or firefox");
+  const key = "nhk_" + randomBytes(24).toString("base64url");
+  keys.push({ id: randomBytes(4).toString("hex"), name, hash: sha(key), prefix: key.slice(0, 8), created: new Date().toISOString(), ...(b?.length ? { browsers: b } : {}), ...(admin ? { admin: true } : {}) });
+  saveKeys(keys);
+  return { name, key, admin, browsers: b?.length ? b : undefined, note: "shown once; store it safely" };
+}
+function revokeKey(nameOrId: string) {
+  const keys = loadKeys();
+  const victim = keys.find((k) => k.name === nameOrId || k.id === nameOrId);
+  if (!victim) throw new Error("no such key");
+  if (victim.id.startsWith("env-")) throw new Error("keys from NOHEAD_API_KEYS can't be revoked here");
+  if (victim.admin && keys.filter((k) => k.admin).length === 1) throw new Error("refusing to revoke the last admin key");
+  saveKeys(keys.filter((k) => k !== victim));
+  return { revoked: victim.name };
+}
+
 export function keysCommand(args: string[]) {
   const [sub, ...rest] = args;
   const keys = loadKeys();
@@ -78,18 +101,10 @@ export function keysCommand(args: string[]) {
     if (!name || !/^[\w.-]{1,40}$/.test(name)) throw new Error("usage: nohead gateway keys add <name> [--browsers chrome,firefox]");
     if (keys.some((k) => k.name === name)) throw new Error(`key "${name}" already exists`);
     const bi = rest.indexOf("--browsers");
-    const key = "nhk_" + randomBytes(24).toString("base64url");
-    keys.push({ id: randomBytes(4).toString("hex"), name, hash: sha(key), prefix: key.slice(0, 8), created: new Date().toISOString(), ...(bi >= 0 ? { browsers: rest[bi + 1].split(",") } : {}) });
-    saveKeys(keys);
-    return { name, key, note: "shown once; store it safely" };
+    return createKey(name, bi >= 0 ? rest[bi + 1].split(",") : undefined, rest.includes("--admin"));
   }
   if (sub === "list" || !sub) return keys.map(({ hash, ...k }) => k);
-  if (sub === "revoke") {
-    const left = keys.filter((k) => k.name !== rest[0] && k.id !== rest[0]);
-    if (left.length === keys.length) throw new Error("no such key");
-    saveKeys(left);
-    return { revoked: rest[0] };
-  }
+  if (sub === "revoke") return revokeKey(rest[0]);
   throw new Error("usage: nohead gateway keys add|list|revoke");
 }
 
@@ -107,10 +122,14 @@ class Link {
   send(o: any) {
     if (!this.sock.destroyed) this.sock.write(JSON.stringify(o) + "\n");
   }
-  rpc(cid: string, session: string, key: string, persistent: boolean, method: string, params: any): Promise<any> {
+  linkedAt = new Date().toISOString();
+  get hostname(): string {
+    return this.info.hostname || "unknown";
+  }
+  rpc(cid: string, session: string, key: string, persistent: boolean, method: string, params: any, admin = false): Promise<any> {
     if (!this.alive) return Promise.reject(new NoHeadError("no_browser", "browser link closed"));
     if (!this.opened.has(cid)) {
-      this.send({ t: "open", cid, session, persistent, key });
+      this.send({ t: "open", cid, session, persistent, key, admin });
       this.opened.add(cid);
     }
     const id = ++this.n;
@@ -165,14 +184,14 @@ class RemoteBackend implements Backend {
     return l;
   }
   async call(method: string, params: any = {}) {
-    if (method === "session.set" || method === "dev.reload") throw new NoHeadError("policy_denied", `${method} is not available through the gateway`);
+    if (method === "session.set" || method === "dev.reload" || method === "host.setPolicy" || method.startsWith("admin.")) throw new NoHeadError("policy_denied", `${method} is not available through the gateway`);
     const l = this.pick();
     this.usedLinks.add(l);
     if (method === "host.hello") return { ...(await l.rpc(this.cid, this.session, this.key.name, this.persistent, method, params)), session: this.session, gateway: true };
     return l.rpc(this.cid, this.session, this.key.name, this.persistent, method, params);
   }
   async listBrowsers() {
-    return liveLinks(this.key.browsers).map((l) => ({ browser: l.browser, pid: l.info.pid, version: l.info.version, extension: l.info.extension }));
+    return liveLinks(this.key.browsers).map((l) => ({ browser: l.browser, hostname: l.hostname, pid: l.info.pid, version: l.info.version, extension: l.info.extension }));
   }
   async select(browser: string) {
     if (this.key.browsers && !this.key.browsers.includes(browser)) throw new NoHeadError("policy_denied", `key "${this.key.name}" may not use ${browser}`);
@@ -223,7 +242,7 @@ export async function runGateway(args: string[]) {
               return;
             }
             clearTimeout(helloTimer);
-            link = new Link(sock, { browser: m.browser, pid: m.pid, version: m.version, extension: m.extension });
+            link = new Link(sock, { browser: m.browser, pid: m.pid, version: m.version, extension: m.extension, hostname: m.hostname });
             links.push(link);
             console.error(`browser linked: ${m.browser} (host pid ${m.pid}) from ${sock.remoteAddress}`);
             continue;
@@ -243,7 +262,12 @@ export async function runGateway(args: string[]) {
     .listen(linkPort, linkHost, () => console.error(`link listener on ${linkHost}:${linkPort}`));
 
   // HTTP API
-  const mcpSessions = new Map<string, { t: StreamableHTTPServerTransport; backend: RemoteBackend; key: string }>();
+  const mcpSessions = new Map<string, { t: StreamableHTTPServerTransport; backend: RemoteBackend; key: string; lastSeen: number }>();
+  // close MCP sessions idle longer than NOHEAD_MCP_IDLE_MINUTES (default 60); their tabs become orphaned -> tab TTL closes them
+  const idleMs = Number(process.env.NOHEAD_MCP_IDLE_MINUTES || 60) * 60000;
+  setInterval(() => {
+    for (const [id, e] of mcpSessions) if (Date.now() - e.lastSeen > idleMs) e.t.close().catch(() => {});
+  }, Math.min(idleMs, 5 * 60000)).unref();
   const rpcBackends = new Map<string, RemoteBackend>();
   const keyFrom = (req: http.IncomingMessage) => {
     const auth = req.headers.authorization;
@@ -269,6 +293,14 @@ export async function runGateway(args: string[]) {
     const url = new URL(req.url || "/", "http://x");
     try {
       if (url.pathname === "/health") return sendJson(res, 200, { ok: true, version: VERSION, browsers: liveLinks().map((l) => l.browser) });
+      if (url.pathname === "/" || url.pathname === "/admin" || url.pathname === "/admin/") {
+        if (url.pathname === "/") {
+          res.writeHead(302, { location: "/admin/" }).end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:", "x-frame-options": "DENY", "referrer-policy": "no-referrer" }).end(ADMIN_HTML);
+        return;
+      }
       const key = keyFrom(req);
       if (!key) {
         access({ ip: req.socket.remoteAddress, path: url.pathname, status: 401 });
@@ -276,6 +308,12 @@ export async function runGateway(args: string[]) {
         return;
       }
       const browser = (req.headers["x-nohead-browser"] as string) || url.searchParams.get("browser") || undefined;
+
+      if (url.pathname.startsWith("/admin/api/")) {
+        if (!key.admin) return sendJson(res, 403, { error: "admin key required" });
+        access({ ip: req.socket.remoteAddress, key: key.name, admin: req.method + " " + url.pathname });
+        return adminApi(req, res, url, key);
+      }
 
       if (url.pathname === "/v1/browsers" && req.method === "GET") {
         return sendJson(res, 200, { browsers: await new RemoteBackend(key, "x").listBrowsers() });
@@ -310,15 +348,16 @@ export async function runGateway(args: string[]) {
           } catch (e: any) {
             return sendJson(res, 403, { jsonrpc: "2.0", error: { code: -32000, message: String(e?.message ?? e), data: { code: e?.code } }, id: null });
           }
-          const t = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), onsessioninitialized: (id) => mcpSessions.set(id, { t, backend, key: key.id }) });
+          const t = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), onsessioninitialized: (id) => mcpSessions.set(id, { t, backend, key: key.id, lastSeen: Date.now() }) });
           t.onclose = () => {
             if (t.sessionId) mcpSessions.delete(t.sessionId);
             backend.close();
           };
           await buildServer(backend).connect(t);
-          entry = { t, backend, key: key.id };
+          entry = { t, backend, key: key.id, lastSeen: Date.now() };
           access({ ip: req.socket.remoteAddress, key: key.name, mcp: "initialize", session: backend.session });
         }
+        entry.lastSeen = Date.now();
         await entry.t.handleRequest(req, res, body);
         return;
       }
@@ -327,6 +366,84 @@ export async function runGateway(args: string[]) {
       if (!res.headersSent) sendJson(res, 500, { error: String(e?.message ?? e) });
     }
   });
+  // ---------------- admin API
+  const adminCall = (l: Link, key: ApiKey, method: string, params: any = {}) => l.rpc(`admin-${key.id}`, `admin/${key.name}`, key.name, true, method, params, true);
+  async function adminApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL, key: ApiKey) {
+    const parts = url.pathname.replace(/^\/admin\/api\//, "").split("/").filter(Boolean);
+    const body = ["POST", "PUT", "DELETE"].includes(req.method!) ? (await readBody(req)) ?? {} : {};
+    const ok = (o: any) => sendJson(res, 200, o);
+    const bad = (code: number, msg: string) => sendJson(res, code, { error: msg });
+    const byHost = () => {
+      const m = new Map<string, Link[]>();
+      for (const l of liveLinks()) m.set(l.hostname, [...(m.get(l.hostname) ?? []), l]);
+      return m;
+    };
+    const findLink = (hostname: string, browser?: string) => liveLinks().find((l) => l.hostname === hostname && (!browser || l.browser === browser));
+    try {
+      if (parts[0] === "whoami") return ok({ name: key.name, admin: true, version: VERSION });
+      if (parts[0] === "overview") {
+        const hosts: any[] = [];
+        for (const [hostname, ls] of byHost()) {
+          let policy: any = null;
+          try {
+            policy = await adminCall(ls[0], key, "host.policy");
+          } catch {}
+          hosts.push({ hostname, browsers: ls.map((l) => ({ browser: l.browser, pid: l.info.pid, version: l.info.version, linkedAt: l.linkedAt, userAgent: l.info.extension?.userAgent })), policy });
+        }
+        return ok({ version: VERSION, hosts, keys: loadKeys().length, mcpSessions: mcpSessions.size });
+      }
+      if (parts[0] === "keys") {
+        if (req.method === "GET") return ok({ keys: loadKeys().map(({ hash, ...k }) => k) });
+        if (req.method === "POST") return ok(createKey(String(body.name ?? ""), body.browsers, !!body.admin));
+        if (req.method === "DELETE" && parts[1]) {
+          if (parts[1] === key.name) return bad(400, "you can't revoke the key you are signed in with");
+          return ok(revokeKey(decodeURIComponent(parts[1])));
+        }
+      }
+      if (parts[0] === "hosts" && parts[1] && parts[2] === "policy") {
+        const l = findLink(decodeURIComponent(parts[1]));
+        if (!l) return bad(404, "host not linked");
+        if (req.method === "GET") return ok(await adminCall(l, key, "host.policy"));
+        if (req.method === "PUT") return ok(await adminCall(l, key, "host.setPolicy", { policy: body.policy ?? body }));
+      }
+      if (parts[0] === "tabs" && req.method === "GET") {
+        const out: any[] = [];
+        await Promise.all(
+          liveLinks().map(async (l) => {
+            try {
+              const r = await adminCall(l, key, "admin.tabs");
+              for (const t of r.tabs) out.push({ ...t, hostname: l.hostname, browser: l.browser });
+            } catch (e: any) {
+              out.push({ hostname: l.hostname, browser: l.browser, error: String(e?.message ?? e) });
+            }
+          }),
+        );
+        return ok({ tabs: out });
+      }
+      if (parts[0] === "tabs" && req.method === "POST" && (parts[1] === "close" || parts[1] === "keep")) {
+        const l = findLink(String(body.hostname), String(body.browser));
+        if (!l) return bad(404, "browser not linked");
+        return ok(await adminCall(l, key, parts[1] === "close" ? "admin.closeTab" : "admin.keepTab", { tab: Number(body.tab), keep: !!body.keep }));
+      }
+      if (parts[0] === "sweep" && req.method === "POST") {
+        const res2: any[] = [];
+        for (const l of liveLinks()) res2.push({ hostname: l.hostname, browser: l.browser, ...(await adminCall(l, key, "tabs.sweep").catch((e: any) => ({ error: e.message }))) });
+        return ok({ results: res2 });
+      }
+      if (parts[0] === "access" && req.method === "GET") {
+        const limit = Math.min(Number(url.searchParams.get("limit") ?? 200), 2000);
+        let lines: string[] = [];
+        try {
+          lines = readFileSync(ACCESS_LOG, "utf8").trim().split("\n").slice(-limit);
+        } catch {}
+        return ok({ entries: lines.map((x) => { try { return JSON.parse(x); } catch { return { raw: x }; } }).reverse() });
+      }
+      return bad(404, "unknown admin endpoint");
+    } catch (e: any) {
+      return sendJson(res, e?.code === "bad_params" || /must|already|no such|refusing|name/.test(e?.message) ? 400 : 500, { error: String(e?.message ?? e), code: e?.code });
+    }
+  }
+
   srv.listen(httpPort, httpHost, () => console.error(`noheadless gateway ${VERSION} on http://${httpHost}:${httpPort} (MCP: /mcp, RPC: /v1/rpc)`));
 }
 

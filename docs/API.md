@@ -45,6 +45,25 @@ Most `page.*` methods accept these:
 | `tabs.open` | `url?`, `window?: "dedicated"\|"current"`, `wait?: "load"\|"none"`, `active?` | `{tab}` |
 | `tabs.close` / `tabs.focus` | `tab?` | |
 | `tabs.claim` | `tab` | Takes an orphaned or user-granted tab. |
+| `tabs.keep` | `tab?`, `keep?`, `ttl_minutes?` (null = policy default) | Exempts a tab from TTL, or sets its own idle TTL. |
+| `tabs.cleanup` | `mode: all\|idle`, `idle_minutes?`, `include_kept?` | Closes this session's tabs now. Returns `{closed}`. |
+| `tabs.sweep` | – | Runs the TTL sweep now. Returns `{closed:[{tab,reason}]}`. It also runs every 20 s. |
+
+`tabs.open` also accepts `ttl_minutes` and `keep`. Its result includes `evicted` when the per-session limit closed older tabs.
+
+Agent tabs in `tabs.list` carry four extra fields:
+
+* `keep`
+* `ttl_minutes`
+* `last_used`
+* `expires_at`
+
+Calling a tab closed by TTL fails with `not_found` and the message `tab N expired (TTL: …)`.
+
+Two methods are for admin clients only (the local socket, or the gateway's admin channel):
+
+* `host.setPolicy {policy}`: validates, merges and writes `config.json`.
+* `admin.tabs`, `admin.closeTab`, `admin.keepTab`.
 
 ## Page
 

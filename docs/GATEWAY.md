@@ -29,11 +29,30 @@ The script does the following:
 
 Check: `curl http://<machine>.<tailnet>.ts.net:7333/health` should return `{"ok":true,"browsers":["chrome","firefox"]}`.
 
+## Admin web UI
+
+Open `http://<machine>.<tailnet>.ts.net:7333/admin/` and sign in with an **admin** key. `scripts/gateway-up.sh` creates one named `admin` on the first run. The UI has five pages:
+
+* **Overview**: linked browsers and machines, key count, active MCP sessions, the current TTL.
+* **Settings**: the policy of each linked browser machine, saved to that machine's `~/.nohead/config.json`. It covers:
+  * tab TTL: idle, orphaned, per-session limit, max lifetime
+  * user-tab access, `evaluate`, closing tabs when a session ends, the audit log
+  * domain allow and block lists
+  * the download folder and limits, and blocked file extensions
+* **Agent tabs**: every agent-owned tab with its session, last use and expiry, plus keep/unkeep, close and "sweep now".
+* **API keys**: create a key (optionally Chrome-only or Firefox-only, or admin). The key is shown once. You can also revoke keys. The last admin key and the key you're signed in with can't be revoked.
+* **Access log**: the latest 200 requests, including rejected ones.
+
+The admin API behind the UI is `/admin/api/{whoami,overview,keys,hosts/:host/policy,tabs,tabs/close,tabs/keep,sweep,access}`. It requires an admin key; any other key gets `403`. Normal keys can't call `host.setPolicy` or `admin.*` over RPC either.
+
+MCP sessions idle for more than `NOHEAD_MCP_IDLE_MINUTES` (default 60) are closed. Their tabs become orphaned, and the tab TTL then cleans them up.
+
 ## API keys
 
 ```bash
 docker exec noheadless-gateway node /app/nohead.mjs gateway keys add laptop               # prints nhk_... once
 docker exec noheadless-gateway node /app/nohead.mjs gateway keys add ci --browsers chrome  # restrict to Chrome
+docker exec noheadless-gateway node /app/nohead.mjs gateway keys add ops --admin            # admin UI access
 docker exec noheadless-gateway node /app/nohead.mjs gateway keys list
 docker exec noheadless-gateway node /app/nohead.mjs gateway keys revoke laptop
 ```

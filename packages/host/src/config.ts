@@ -20,6 +20,7 @@ export interface Policy {
   blockedExtensions: string[];
   closeTabsOnSessionEnd: boolean;
   audit: boolean;
+  tabTtl: { enabled: boolean; idleMinutes: number; orphanedMinutes: number; maxLifetimeMinutes: number; maxTabsPerSession: number };
 }
 
 export const DEFAULT_POLICY: Policy = {
@@ -34,6 +35,7 @@ export const DEFAULT_POLICY: Policy = {
   blockedExtensions: ["exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "jar", "app", "pkg", "command", "sh"],
   closeTabsOnSessionEnd: false,
   audit: true,
+  tabTtl: { enabled: true, idleMinutes: 30, orphanedMinutes: 5, maxLifetimeMinutes: 0, maxTabsPerSession: 30 },
 };
 
 export function ensureDirs() {
@@ -45,7 +47,8 @@ export function loadPolicy(): Policy {
   try {
     const st = statSync(CONFIG_PATH);
     if (cache && cache.mtime === st.mtimeMs) return cache.policy;
-    const policy = { ...DEFAULT_POLICY, ...JSON.parse(readFileSync(CONFIG_PATH, "utf8")) };
+    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+    const policy = { ...DEFAULT_POLICY, ...raw, tabTtl: { ...DEFAULT_POLICY.tabTtl, ...(raw.tabTtl || {}) } };
     cache = { mtime: st.mtimeMs, policy };
     return policy;
   } catch {
@@ -91,4 +94,47 @@ export function audit(entry: any) {
   try {
     appendFileSync(AUDIT_PATH, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n", { mode: 0o600 });
   } catch {}
+}
+
+/** Validate + merge a partial policy update and write it to config.json (used by the admin UI). */
+export function updatePolicy(patch: any): Policy {
+  const cur = loadPolicy();
+  const out: any = { ...cur };
+  const bool = (k: string) => {
+    if (patch[k] !== undefined) {
+      if (typeof patch[k] !== "boolean") throw new Error(`${k} must be boolean`);
+      out[k] = patch[k];
+    }
+  };
+  const num = (o: any, src: any, k: string, min = 0) => {
+    if (src[k] !== undefined) {
+      const v = Number(src[k]);
+      if (!Number.isFinite(v) || v < min) throw new Error(`${k} must be a number >= ${min}`);
+      o[k] = v;
+    }
+  };
+  const strs = (k: string) => {
+    if (patch[k] !== undefined) {
+      if (!Array.isArray(patch[k]) || patch[k].some((x: any) => typeof x !== "string")) throw new Error(`${k} must be a list of strings`);
+      out[k] = patch[k].map((x: string) => x.trim()).filter(Boolean);
+    }
+  };
+  for (const k of ["allowUserTabs", "allowEvaluate", "closeTabsOnSessionEnd", "audit"]) bool(k);
+  for (const k of ["allowedDomains", "blockedDomains", "blockedExtensions"]) strs(k);
+  for (const k of ["maxDownloadBytes", "fetchMaxBytes"]) num(out, patch, k);
+  num(out, patch, "maxConcurrentDownloads", 1);
+  if (patch.downloadDir !== undefined) {
+    if (typeof patch.downloadDir !== "string" || !patch.downloadDir.trim()) throw new Error("downloadDir must be a path");
+    out.downloadDir = patch.downloadDir.trim();
+  }
+  if (patch.tabTtl !== undefined) {
+    const t = { ...cur.tabTtl };
+    if (patch.tabTtl.enabled !== undefined) t.enabled = !!patch.tabTtl.enabled;
+    for (const k of ["idleMinutes", "orphanedMinutes", "maxLifetimeMinutes", "maxTabsPerSession"]) num(t, patch.tabTtl, k);
+    out.tabTtl = t;
+  }
+  ensureDirs();
+  writeFileSync(CONFIG_PATH, JSON.stringify(out, null, 2) + "\n", { mode: 0o600 });
+  cache = null;
+  return loadPolicy();
 }

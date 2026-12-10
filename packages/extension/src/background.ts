@@ -14,7 +14,114 @@ class RpcError extends Error {
 }
 
 // ---------------------------------------------------------------- state
-type Owner = { session: string; orphaned?: boolean };
+type Owner = { session: string; orphaned?: boolean; orphanedAt?: number; created: number; lastUsed: number; ttl?: number; keep?: boolean };
+const expired = new Map<number, string>(); // tabId -> reason (recently closed by TTL)
+const userSeen = new Map<number, number>(); // agent tab -> last time the *user* activated it
+const selfActivated = new Map<number, number>(); // tabs we activated ourselves (ignore those activations)
+async function activate(tabId: number) {
+  selfActivated.set(tabId, Date.now());
+  return api.tabs.update(tabId, { active: true });
+}
+api.tabs.onActivated.addListener(({ tabId }: any) => {
+  const o = owners.get(tabId);
+  if (!o) return;
+  const self = selfActivated.get(tabId);
+  if ((self && Date.now() - self < 2000) || Date.now() - o.created < 2000) return;
+  userSeen.set(tabId, Date.now());
+});
+const DEFAULT_TTL = { enabled: true, idleMinutes: 30, orphanedMinutes: 5, maxLifetimeMinutes: 0, maxTabsPerSession: 30 };
+function ttlPolicy(): typeof DEFAULT_TTL {
+  return { ...DEFAULT_TTL, ...(lastPolicy?.tabTtl || {}) };
+}
+function setOwner(tabId: number, session: string, extra: Partial<Owner> = {}) {
+  const prev = owners.get(tabId);
+  const now = Date.now();
+  owners.set(tabId, { created: prev?.created ?? now, lastUsed: now, ttl: prev?.ttl, keep: prev?.keep, ...extra, session, orphaned: extra.orphaned ?? false, orphanedAt: extra.orphaned ? now : undefined });
+  saveState();
+}
+function touch(tabId: number) {
+  const o = owners.get(tabId);
+  if (o) {
+    o.lastUsed = Date.now();
+    saveState();
+  }
+}
+let saveTimer: any = null;
+function saveState() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    api.storage?.local
+      ?.set({ nhState: { owners: [...owners.entries()], agentWindows: [...agentWindows.entries()], current: [...current.entries()], granted: [...userGranted], policy: lastPolicy } })
+      .catch(() => {});
+  }, 300);
+}
+async function loadState() {
+  try {
+    const { nhState } = (await api.storage.local.get("nhState")) || {};
+    if (!nhState) return;
+    const live = new Set((await api.tabs.query({})).map((t: any) => t.id));
+    for (const [id, o] of nhState.owners || []) if (live.has(id) && !owners.has(id)) owners.set(id, o);
+    for (const [s, w] of nhState.agentWindows || []) if (!agentWindows.has(s)) agentWindows.set(s, w);
+    for (const [s, t] of nhState.current || []) if (live.has(t) && !current.has(s)) current.set(s, t);
+    for (const t of nhState.granted || []) if (live.has(t)) userGranted.add(t);
+    if (nhState.policy && !Object.keys(lastPolicy).length) lastPolicy = nhState.policy;
+    updateBadge();
+  } catch (e) {
+    console.warn("loadState failed", e);
+  }
+}
+function expiresAt(tabId: number, t?: any): number | null {
+  const o = owners.get(tabId);
+  const pol = ttlPolicy();
+  if (!o || o.keep || !pol.enabled) return null;
+  const last = Math.max(o.lastUsed, userSeen.get(tabId) ?? 0);
+  let exp = o.orphaned ? Math.max(o.orphanedAt ?? 0, last) + pol.orphanedMinutes * 60000 : last + (o.ttl ?? pol.idleMinutes) * 60000;
+  if (pol.maxLifetimeMinutes > 0) exp = Math.min(exp, o.created + pol.maxLifetimeMinutes * 60000);
+  return exp;
+}
+async function expireTab(tabId: number, reason: string) {
+  expired.set(tabId, reason);
+  if (expired.size > 500) expired.delete(expired.keys().next().value!);
+  owners.delete(tabId);
+  saveState();
+  await api.tabs.remove(tabId).catch(() => {});
+  post({ type: "log", level: "info", msg: `ttl: closed tab ${tabId} (${reason})` });
+}
+async function sweep(): Promise<{ closed: { tab: number; reason: string }[] }> {
+  const pol = ttlPolicy();
+  const closed: { tab: number; reason: string }[] = [];
+  if (!pol.enabled) return { closed };
+  const now = Date.now();
+  const tabs = new Map((await api.tabs.query({})).map((t: any) => [t.id, t]));
+  for (const [tabId, o] of [...owners]) {
+    const t: any = tabs.get(tabId);
+    if (!t) {
+      owners.delete(tabId);
+      continue;
+    }
+    const exp = expiresAt(tabId, t);
+    if (exp !== null && exp <= now) {
+      const reason = o.orphaned ? `orphaned > ${pol.orphanedMinutes}m` : pol.maxLifetimeMinutes > 0 && o.created + pol.maxLifetimeMinutes * 60000 <= now ? `max lifetime ${pol.maxLifetimeMinutes}m` : `idle > ${o.ttl ?? pol.idleMinutes}m`;
+      await expireTab(tabId, reason);
+      closed.push({ tab: tabId, reason });
+    }
+  }
+  if (closed.length) updateBadge();
+  return { closed };
+}
+/** keep at most maxTabsPerSession agent tabs for a session (closing least-recently-used, never kept ones) */
+async function enforceCap(session: string, reserve = 0) {
+  const pol = ttlPolicy();
+  if (!pol.enabled || !pol.maxTabsPerSession) return [];
+  const mine = [...owners].filter(([, o]) => o.session === session && !o.orphaned && !o.keep).sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+  const over = mine.length + reserve - pol.maxTabsPerSession;
+  const closed: number[] = [];
+  for (let i = 0; i < over && i < mine.length; i++) {
+    await expireTab(mine[i][0], `session tab limit ${pol.maxTabsPerSession}`);
+    closed.push(mine[i][0]);
+  }
+  return closed;
+}
 const owners = new Map<number, Owner>(); // tabId -> owner
 const current = new Map<string, number>(); // session -> current tabId
 const userGranted = new Set<number>(); // tabs the user explicitly allowed via popup
@@ -63,6 +170,7 @@ api.tabs.onRemoved.addListener((tabId: number) => {
   owners.delete(tabId);
   userGranted.delete(tabId);
   netLog.delete(tabId);
+  saveState();
   attached.delete(tabId);
   for (const [s, t] of current) if (t === tabId) current.delete(s);
   updateBadge();
@@ -117,9 +225,14 @@ function post(msg: any) {
 }
 
 async function onHostMessage(msg: any) {
+  if (msg?.type === "policy") {
+    lastPolicy = msg.policy || {};
+    saveState();
+    return;
+  }
   if (msg?.type !== "req") return;
   const { id, session, method, params, policy } = msg;
-  if (policy) lastPolicy = policy;
+  if (policy) lastPolicy = { ...lastPolicy, ...policy };
   if (session) sessionsSeen.add(session);
   try {
     const result = await dispatch(method, params || {}, session || "default", policy || lastPolicy);
@@ -134,10 +247,12 @@ async function onHostMessage(msg: any) {
 api.alarms?.create?.("nohead-keepalive", { periodInMinutes: 0.5 });
 api.alarms?.onAlarm?.addListener(() => {
   if (!port) connect();
+  sweep().catch(() => {});
 });
+setInterval(() => sweep().catch(() => {}), 20000);
 api.runtime.onStartup?.addListener(connect);
 api.runtime.onInstalled?.addListener(connect);
-connect();
+loadState().finally(connect);
 
 // popup messages
 api.runtime.onMessage.addListener((m: any, _s: any, reply: any) => {
@@ -160,6 +275,7 @@ api.runtime.onMessage.addListener((m: any, _s: any, reply: any) => {
     }
     if (m?.type === "release-all") {
       for (const tabId of [...owners.keys()]) owners.delete(tabId);
+      saveState();
       updateBadge();
       return { ok: true };
     }
@@ -195,7 +311,8 @@ async function getTab(tabId: number) {
   try {
     return await api.tabs.get(tabId);
   } catch {
-    throw new RpcError(ErrorCodes.NOT_FOUND, `tab ${tabId} not found`);
+    const why = expired.get(tabId);
+    throw new RpcError(ErrorCodes.NOT_FOUND, why ? `tab ${tabId} expired (TTL: ${why}); open a new tab` : `tab ${tabId} not found`, why ? { expired: true } : undefined);
   }
 }
 
@@ -214,7 +331,8 @@ async function resolveTab(params: any, session: string, policy: any, write = tru
   tabId = Number(tabId);
   await getTab(tabId);
   canUse(tabId, session, policy, write);
-  if (owners.get(tabId)?.orphaned) owners.set(tabId, { session });
+  if (owners.get(tabId)?.orphaned) setOwner(tabId, session);
+  touch(tabId);
   current.set(session, tabId);
   return tabId;
 }
@@ -429,7 +547,7 @@ async function agentWindow(session: string): Promise<number | null> {
 async function ensureActive(tabId: number) {
   const t = await api.tabs.get(tabId);
   if (!t.active) {
-    await api.tabs.update(tabId, { active: true });
+    await activate(tabId);
     await sleep(150);
   }
 }
@@ -461,7 +579,8 @@ async function groupTab(tab: any) {
 
 function tabInfo(t: any) {
   const o = owners.get(t.id);
-  return { id: t.id, url: t.url, title: t.title, active: t.active, status: t.status, windowId: t.windowId, owner: o ? (o.orphaned ? "(orphaned)" : o.session) : null, granted: userGranted.has(t.id) };
+  const exp = expiresAt(t.id, t);
+  return { id: t.id, url: t.url, title: t.title, active: t.active, status: t.status, windowId: t.windowId, owner: o ? (o.orphaned ? "(orphaned)" : o.session) : null, granted: userGranted.has(t.id), ...(o ? { keep: !!o.keep, ttl_minutes: o.ttl ?? null, last_used: new Date(o.lastUsed).toISOString(), expires_at: exp ? new Date(exp).toISOString() : null } : {}) };
 }
 
 // ---------------------------------------------------------------- media helpers
@@ -536,7 +655,7 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       for (const [tabId, o] of owners) {
         if (o.session !== p.session) continue;
         if (p.closeTabs) api.tabs.remove(tabId).catch(() => {});
-        else owners.set(tabId, { session: o.session, orphaned: true });
+        else setOwner(tabId, o.session, { orphaned: true, lastUsed: o.lastUsed });
       }
       updateBadge();
       return { ok: true };
@@ -557,6 +676,7 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       const url = p.url || "about:blank";
       const where = p.window ?? "dedicated";
       let tab: any;
+      const evicted = await enforceCap(session, 1);
       let wid = where === "dedicated" ? await agentWindow(session) : null;
       if (where === "dedicated" && wid === null) {
         const w = await api.windows.create({ url, focused: false, ...(IS_FIREFOX ? {} : { width: 1280, height: 900 }) });
@@ -565,8 +685,9 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       } else {
         tab = await api.tabs.create({ url, active: p.active ?? where === "dedicated", ...(wid !== null ? { windowId: wid } : {}) });
       }
-      owners.set(tab.id, { session });
+      setOwner(tab.id, session, { ...(p.keep ? { keep: true } : {}), ...(p.ttl_minutes ? { ttl: Number(p.ttl_minutes) } : {}) });
       current.set(session, tab.id);
+      evicted.push(...(await enforceCap(session)));
       updateBadge();
       groupTab(tab);
       if (p.wait !== "none" && url !== "about:blank") {
@@ -579,7 +700,7 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
         }
       }
       const t = await api.tabs.get(tab.id);
-      return { tab: tabInfo(t) };
+      return { tab: tabInfo(t), ...(evicted.length ? { evicted } : {}) };
     }
     case "tabs.close": {
       const tabId = await resolveTab(p, session, policy);
@@ -588,9 +709,51 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
     }
     case "tabs.focus": {
       const tabId = await resolveTab(p, session, policy, false);
-      const t = await api.tabs.update(tabId, { active: true });
+      const t = await activate(tabId);
       if (p.window !== false) await api.windows.update(t.windowId, { focused: true });
       return { tab: tabInfo(await api.tabs.get(tabId)) };
+    }
+    case "tabs.keep": {
+      const tabId = await resolveTab(p, session, policy);
+      const o = owners.get(tabId);
+      if (!o) throw new RpcError(ErrorCodes.TAB_NOT_OWNED, "only agent tabs have a TTL");
+      if (p.keep !== undefined) o.keep = !!p.keep;
+      if (p.ttl_minutes !== undefined) o.ttl = p.ttl_minutes === null ? undefined : Number(p.ttl_minutes);
+      o.lastUsed = Date.now();
+      saveState();
+      return { tab: tabInfo(await api.tabs.get(tabId)) };
+    }
+    case "tabs.cleanup": {
+      const closed: number[] = [];
+      const idleMs = p.idle_minutes !== undefined ? Number(p.idle_minutes) * 60000 : null;
+      for (const [tabId, o] of [...owners]) {
+        if (o.session !== session || (o.keep && !p.include_kept)) continue;
+        if (p.mode !== "all" && idleMs !== null && Date.now() - o.lastUsed < idleMs) continue;
+        if (p.mode !== "all" && idleMs === null) continue;
+        await expireTab(tabId, "cleanup");
+        closed.push(tabId);
+      }
+      updateBadge();
+      return { closed };
+    }
+    case "tabs.sweep":
+      return sweep();
+    case "admin.tabs": {
+      const tabs = await api.tabs.query({});
+      return { policy: ttlPolicy(), tabs: tabs.filter((t: any) => owners.has(t.id)).map(tabInfo) };
+    }
+    case "admin.closeTab": {
+      if (!owners.has(Number(p.tab))) throw new RpcError(ErrorCodes.TAB_NOT_OWNED, "admin can only close agent tabs");
+      await expireTab(Number(p.tab), "closed by admin");
+      updateBadge();
+      return { closed: Number(p.tab) };
+    }
+    case "admin.keepTab": {
+      const o = owners.get(Number(p.tab));
+      if (!o) throw new RpcError(ErrorCodes.NOT_FOUND, "not an agent tab");
+      o.keep = !!p.keep;
+      saveState();
+      return { tab: tabInfo(await api.tabs.get(Number(p.tab))) };
     }
     case "tabs.claim": {
       const tabId = Number(p.tab);
@@ -598,7 +761,7 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       const o = owners.get(tabId);
       if (o && !o.orphaned && o.session !== session) throw new RpcError(ErrorCodes.TAB_NOT_OWNED, "tab owned by another session");
       if (!o && !(policy.allowUserTabs || userGranted.has(tabId))) throw new RpcError(ErrorCodes.POLICY_DENIED, "user tab: needs user grant (extension popup) or allowUserTabs");
-      owners.set(tabId, { session });
+      setOwner(tabId, session);
       current.set(session, tabId);
       updateBadge();
       return { tab: tabInfo(await api.tabs.get(tabId)) };
@@ -800,7 +963,7 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
 async function screenshot(tabId: number, session: string, p: any) {
   const t = await api.tabs.get(tabId);
   if (!t.active) {
-    await api.tabs.update(tabId, { active: true });
+    await activate(tabId);
     await sleep(250);
   }
   const fmt = p.format === "jpeg" ? "jpeg" : "png";
@@ -815,6 +978,16 @@ async function screenshot(tabId: number, session: string, p: any) {
     }
     const d = await api.tabs.captureTab(tabId, { format: fmt, ...(rect ? { rect } : {}), scale: p.scale ?? undefined });
     return { mime: `image/${fmt}`, data: await dataUrlToB64(d) };
+  }
+  // Chrome: CDP renders a fresh frame even when the window is occluded (captureVisibleTab would return a stale one)
+  if (!p.full_page && (await dbgAttach(tabId))) {
+    let clip: any;
+    if (p.ref || p.selector) {
+      const l = await content(tabId, session, "locate", { ...p, scroll: true });
+      clip = { x: l.rect.x + l.scrollX, y: l.rect.y + l.scrollY, width: Math.max(1, l.rect.width), height: Math.max(1, l.rect.height), scale: 1 };
+    }
+    const r = await cdp(tabId, "Page.captureScreenshot", { format: fmt, ...(clip ? { clip } : {}) });
+    return { mime: `image/${fmt}`, data: r.data };
   }
   if (p.full_page && (await dbgAttach(tabId))) {
     const m = await cdp(tabId, "Page.getLayoutMetrics");

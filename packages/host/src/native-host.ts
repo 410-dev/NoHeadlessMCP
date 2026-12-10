@@ -4,7 +4,9 @@ import { randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, unlinkSync, chmodSync, mkdirSync, renameSync, copyFileSync, statSync } from "node:fs";
 import { join, resolve, sep, basename, extname, dirname } from "node:path";
 import { VERSION, ErrorCodes, streamTypeOf } from "@nohead/protocol";
-import { SOCK_DIR, HOME, ensureDirs, loadPolicy, urlAllowed, expandHome, log, audit } from "./config.js";
+import { SOCK_DIR, HOME, CONFIG_PATH, ensureDirs, loadPolicy, updatePolicy, urlAllowed, expandHome, log, audit } from "./config.js";
+import { hostname } from "node:os";
+import { watchFile } from "node:fs";
 import { readFileSync } from "node:fs";
 
 class HostError extends Error {
@@ -21,6 +23,7 @@ interface Client {
   buf: string;
   send: (obj: any) => void;
   remote?: string; // gateway key name for remote (gateway) clients
+  admin?: boolean; // may call admin.* / host.setPolicy
 }
 
 const MIME_EXT: Record<string, string> = {
@@ -91,6 +94,7 @@ export async function runNativeHost(argv: string[]) {
         browser = msg.browser;
         log("extension hello", msg);
         if (!server) startServer();
+        pushPolicy();
         startLink();
         break;
       case "res": {
@@ -122,6 +126,13 @@ export async function runNativeHost(argv: string[]) {
     }
   }
 
+  function pushPolicy() {
+    if (!extHello) return;
+    const p = loadPolicy();
+    send({ type: "policy", policy: { allowUserTabs: p.allowUserTabs, tabTtl: p.tabTtl } });
+  }
+  watchFile(CONFIG_PATH, { interval: 2000 }, () => pushPolicy());
+
   function toExt(session: string, method: string, params: any, timeoutMs?: number): Promise<any> {
     if (!extHello) return Promise.reject(new HostError(ErrorCodes.NO_BROWSER, "extension not connected"));
     const id = nextExtId++;
@@ -133,7 +144,7 @@ export async function runNativeHost(argv: string[]) {
         reject(new HostError(ErrorCodes.TIMEOUT, `extension did not answer ${method} in ${t}ms`));
       }, t);
       pending.set(id, { resolve, reject, timer });
-      send({ type: "req", id, session, method, params, policy: { allowUserTabs: policy.allowUserTabs } });
+      send({ type: "req", id, session, method, params, policy: { allowUserTabs: policy.allowUserTabs, tabTtl: policy.tabTtl } });
     });
   }
 
@@ -145,7 +156,7 @@ export async function runNativeHost(argv: string[]) {
       unlinkSync(sockPath);
     } catch {}
     server = net.createServer((conn) => {
-      const c: Client = { id: nextClientId++, conn, session: "s-" + randomBytes(4).toString("hex"), persistent: false, buf: "", send: (o) => !conn.destroyed && conn.write(JSON.stringify(o) + "\n") };
+      const c: Client = { id: nextClientId++, conn, admin: true, session: "s-" + randomBytes(4).toString("hex"), persistent: false, buf: "", send: (o) => !conn.destroyed && conn.write(JSON.stringify(o) + "\n") };
       clients.add(c);
       conn.setEncoding("utf8");
       conn.on("data", (d: string) => {
@@ -209,7 +220,7 @@ export async function runNativeHost(argv: string[]) {
     sock.setKeepAlive(true, 15000);
     sock.on("connect", () => {
       linkBackoff = 2000;
-      lsend({ t: "hello", token: g.token, browser, pid: process.pid, version: VERSION, extension: extHello });
+      lsend({ t: "hello", token: g.token, browser, pid: process.pid, version: VERSION, extension: extHello, hostname: hostname() });
       log("gateway link connected", g.url);
     });
     sock.on("data", (d: string) => {
@@ -226,7 +237,7 @@ export async function runNativeHost(argv: string[]) {
           continue;
         }
         if (m.t === "open") {
-          const c: Client = { id: nextClientId++, session: m.session, persistent: m.persistent !== false, buf: "", remote: m.key, send: (o) => lsend({ t: "rpc", cid: m.cid, msg: o }) };
+          const c: Client = { id: nextClientId++, session: m.session, persistent: m.persistent !== false, buf: "", remote: m.key, admin: !!m.admin, send: (o) => lsend({ t: "rpc", cid: m.cid, msg: o }) };
           linkClients.set(m.cid, c);
           clients.add(c);
         } else if (m.t === "rpc") {
@@ -275,9 +286,20 @@ export async function runNativeHost(argv: string[]) {
     }
     switch (method) {
       case "host.hello":
-        return { browser, version: VERSION, extension: extHello, pid: process.pid, socket: sockPath, session: c.session };
+        return { browser, version: VERSION, extension: extHello, pid: process.pid, socket: sockPath, session: c.session, hostname: hostname() };
       case "host.policy":
         return policy;
+      case "host.setPolicy": {
+        if (!c.admin) throw new HostError(ErrorCodes.POLICY_DENIED, "admin only");
+        let next;
+        try {
+          next = updatePolicy(params.policy ?? params);
+        } catch (e: any) {
+          throw new HostError(ErrorCodes.BAD_PARAMS, e.message);
+        }
+        pushPolicy();
+        return next;
+      }
       case "session.set":
         if (c.remote) throw new HostError(ErrorCodes.BAD_PARAMS, "session is managed by the gateway");
         if (!params.name || !/^[\w.:-]{1,64}$/.test(params.name)) throw new HostError(ErrorCodes.BAD_PARAMS, "session name must match [\\w.:-]{1,64}");
@@ -286,6 +308,11 @@ export async function runNativeHost(argv: string[]) {
         return { session: c.session, persistent: c.persistent };
       case "media.download":
         return mediaDownload(c, params);
+      case "admin.tabs":
+      case "admin.closeTab":
+      case "admin.keepTab":
+        if (!c.admin) throw new HostError(ErrorCodes.POLICY_DENIED, "admin only");
+        break;
       case "media.fetch":
       case "media.browserDownload":
         throw new HostError(ErrorCodes.BAD_PARAMS, `${method} is internal; use media.download`);
