@@ -1,0 +1,18 @@
+{
+  "name": "noheadless-mcp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "install:hosts": "node packages/host/dist/nohead.mjs install",
+    "test:e2e": "node tests/e2e/run.mjs",
+    "fixtures": "node tests/fixtures/server.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^24.0.0",
+    "@types/chrome": "^0.1.0"
+  },
+  "packageManager": "pnpm@12.28.0"
+}

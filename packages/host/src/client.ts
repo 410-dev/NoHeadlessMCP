@@ -1,0 +1,207 @@
+// Client library for the NoHeadless native host (JSON-RPC over Unix socket). Used by the MCP server, CLI, and scripts.
+import net from "node:net";
+import { readdirSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { SOCK_DIR } from "./config.js";
+
+export class NoHeadError extends Error {
+  constructor(public code: string, message: string, public data?: any) {
+    super(message);
+  }
+}
+
+export class HostConnection {
+  private sock!: net.Socket;
+  private buf = "";
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void; timer: NodeJS.Timeout }>();
+  closed = false;
+  hello: any = null;
+  constructor(public path: string) {}
+
+  connect(timeoutMs = 2000): Promise<this> {
+    return new Promise((resolve, reject) => {
+      const s = net.createConnection(this.path);
+      const t = setTimeout(() => {
+        s.destroy();
+        reject(new NoHeadError("timeout", "connect timeout"));
+      }, timeoutMs);
+      s.once("connect", () => {
+        clearTimeout(t);
+        this.sock = s;
+        s.setEncoding("utf8");
+        s.on("data", (d: string) => this.onData(d));
+        s.on("close", () => this.onClose());
+        s.on("error", () => {});
+        resolve(this);
+      });
+      s.once("error", (e) => {
+        clearTimeout(t);
+        reject(e);
+      });
+    });
+  }
+  private onData(d: string) {
+    this.buf += d;
+    let i: number;
+    while ((i = this.buf.indexOf("\n")) >= 0) {
+      const line = this.buf.slice(0, i);
+      this.buf = this.buf.slice(i + 1);
+      if (!line.trim()) continue;
+      let msg: any;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const p = this.pending.get(msg.id);
+      if (!p) continue;
+      this.pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.error) p.reject(new NoHeadError(msg.error.data?.code ?? "internal", msg.error.message, msg.error.data));
+      else p.resolve(msg.result);
+    }
+  }
+  private onClose() {
+    this.closed = true;
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(new NoHeadError("no_browser", "connection to native host closed"));
+    }
+    this.pending.clear();
+  }
+  call(method: string, params: any = {}, timeoutMs?: number): Promise<any> {
+    if (this.closed) return Promise.reject(new NoHeadError("no_browser", "connection closed"));
+    const id = this.nextId++;
+    const t = timeoutMs ?? (method === "media.download" ? 3600_000 : (params?.timeout ?? 30000) + 60000);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new NoHeadError("timeout", `${method} timed out`));
+      }, t);
+      this.pending.set(id, { resolve, reject, timer });
+      this.sock.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  }
+  close() {
+    this.closed = true;
+    this.sock?.end();
+  }
+}
+
+export interface BrowserInfo {
+  browser: string;
+  path: string;
+  pid: number;
+  version: string;
+  extension: any;
+}
+
+/** Find live native hosts (one per connected browser). Removes stale sockets. */
+export async function discover(): Promise<BrowserInfo[]> {
+  let files: string[] = [];
+  try {
+    files = readdirSync(SOCK_DIR).filter((f) => f.endsWith(".sock"));
+  } catch {
+    return [];
+  }
+  const out: BrowserInfo[] = [];
+  await Promise.all(
+    files.map(async (f) => {
+      const path = join(SOCK_DIR, f);
+      const c = new HostConnection(path);
+      try {
+        await c.connect(1500);
+        const h = await c.call("host.hello", {}, 3000);
+        out.push({ browser: h.browser, path, pid: h.pid, version: h.version, extension: h.extension });
+      } catch (e: any) {
+        if (e?.code === "ECONNREFUSED" || e?.code === "ENOENT") {
+          try {
+            unlinkSync(path);
+          } catch {}
+        }
+      } finally {
+        c.close();
+      }
+    }),
+  );
+  return out.sort((a, b) => b.pid - a.pid);
+}
+
+export interface NoHeadOptions {
+  browser?: string; // "chrome" | "firefox"
+  session?: string; // named session (persistent across reconnects)
+  persistent?: boolean; // keep tabs owned after disconnect (default true for named sessions)
+  waitMs?: number; // how long to wait for a browser to appear
+}
+
+/** High-level client with auto-discovery and reconnect (e.g. after the extension reloads). */
+export class NoHead {
+  conn: HostConnection | null = null;
+  browser?: string;
+  session?: string;
+  constructor(public opts: NoHeadOptions = {}) {
+    this.browser = opts.browser ?? process.env.NOHEAD_BROWSER ?? undefined;
+    this.session = opts.session ?? process.env.NOHEAD_SESSION ?? undefined;
+  }
+
+  async connect(): Promise<HostConnection> {
+    if (this.conn && !this.conn.closed) return this.conn;
+    const deadline = Date.now() + (this.opts.waitMs ?? 10000);
+    for (;;) {
+      const list = await discover();
+      const pick = this.browser ? list.find((b) => b.browser === this.browser) : list[0];
+      if (pick) {
+        const c = await new HostConnection(pick.path).connect();
+        c.hello = await c.call("host.hello");
+        if (this.session) await c.call("session.set", { name: this.session, persistent: this.opts.persistent ?? true });
+        else this.session = c.hello.session;
+        this.conn = c;
+        return c;
+      }
+      if (Date.now() > deadline) {
+        const avail = list.map((b) => b.browser).join(", ") || "none";
+        throw new NoHeadError("no_browser", `no connected browser${this.browser ? ` for "${this.browser}"` : ""} (available: ${avail}). Is the NoHeadless extension installed and the native host registered (nohead install)?`);
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+
+  async call(method: string, params: any = {}): Promise<any> {
+    for (let attempt = 0; ; attempt++) {
+      const c = await this.connect();
+      try {
+        return await c.call(method, params);
+      } catch (e: any) {
+        if (e?.code === "no_browser" && attempt === 0) {
+          this.conn = null;
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+
+  close() {
+    this.conn?.close();
+    this.conn = null;
+  }
+
+  // convenience
+  tabs(all = false) { return this.call("tabs.list", { all }); }
+  open(url: string, opts: any = {}) { return this.call("tabs.open", { url, ...opts }); }
+  navigate(url: string, opts: any = {}) { return this.call("page.navigate", { url, ...opts }); }
+  snapshot(opts: any = {}) { return this.call("page.snapshot", opts); }
+  content(opts: any = {}) { return this.call("page.content", opts); }
+  html(opts: any = {}) { return this.call("page.html", opts); }
+  click(ref: string, opts: any = {}) { return this.call("page.click", { ref, ...opts }); }
+  type(ref: string, text: string, opts: any = {}) { return this.call("page.type", { ref, text, ...opts }); }
+  press(key: string, opts: any = {}) { return this.call("page.press", { key, ...opts }); }
+  screenshot(opts: any = {}) { return this.call("page.screenshot", opts); }
+  media(filter: any = {}) { return this.call("media.list", filter); }
+  download(urlsOrItems: any[], opts: any = {}) {
+    const items = urlsOrItems.filter((x) => typeof x === "object");
+    const urls = urlsOrItems.filter((x) => typeof x === "string");
+    return this.call("media.download", { items, urls, ...opts });
+  }
+}

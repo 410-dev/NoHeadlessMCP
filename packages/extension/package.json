@@ -1,0 +1,12 @@
+{
+  "name": "@nohead/extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "firefox": "web-ext run --source-dir dist/firefox --firefox=/Applications/Firefox.app/Contents/MacOS/firefox --firefox-profile ../../.web-ext-profile --profile-create-if-missing --keep-profile-changes --no-reload"
+  },
+  "dependencies": { "@nohead/protocol": "workspace:*", "@mozilla/readability": "^0.6.0", "turndown": "^7.2.0" },
+  "devDependencies": { "esbuild": "^0.28.0", "web-ext": "^10.9.0", "@types/turndown": "^5.0.5" }
+}
