@@ -569,7 +569,15 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       current.set(session, tab.id);
       updateBadge();
       groupTab(tab);
-      if (p.wait !== "none" && url !== "about:blank") await waitTabComplete(tab.id, p.timeout ?? 30000).catch(() => {});
+      if (p.wait !== "none" && url !== "about:blank") {
+        const deadline = Date.now() + (p.timeout ?? 30000);
+        while (Date.now() < deadline) {
+          const t = await api.tabs.get(tab.id).catch(() => null);
+          if (!t) break;
+          if (t.status === "complete" && t.url && t.url !== "about:blank" && !t.pendingUrl) break;
+          await sleep(100);
+        }
+      }
       const t = await api.tabs.get(tab.id);
       return { tab: tabInfo(t) };
     }
@@ -671,10 +679,12 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       return screenshot(tabId, session, p);
     case "page.click": {
       const info = await content(tabId, session, "locate", p);
-      if (await trustedReady(tabId, p)) {
+      if (!info.hidden && (await trustedReady(tabId, p))) {
         const fresh = await content(tabId, session, "locate", p);
+        if (!fresh.hidden) {
         await cdpClick(tabId, fresh.x, fresh.y, p.button ?? "left", p.double ? 2 : 1);
         return { clicked: fresh.desc, trusted: true };
+        }
       }
       await content(tabId, session, "click", p);
       return { clicked: info.desc, trusted: false };
@@ -682,8 +692,10 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
     case "page.hover": {
       if (await trustedReady(tabId, p)) {
         const l = await content(tabId, session, "locate", p);
-        await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: l.x, y: l.y });
-        return { hovered: l.desc, trusted: true };
+        if (!l.hidden) {
+          await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: l.x, y: l.y });
+          return { hovered: l.desc, trusted: true };
+        }
       }
       return { ...(await content(tabId, session, "hover", p)), trusted: false };
     }
@@ -691,10 +703,12 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       if (await trustedReady(tabId, p)) {
         const f = await content(tabId, session, "focus", p);
         if (f.editable === false) throw new RpcError(ErrorCodes.BAD_PARAMS, `element is not editable: ${f.desc}`);
+        if (!f.hidden) {
         if (p.text) await cdp(tabId, "Input.insertText", { text: String(p.text) });
         if (p.submit) await cdpKey(tabId, "Enter");
         const v = await content(tabId, session, "value", p);
         return { typed: f.desc, value: v.value, trusted: true };
+        }
       }
       return { ...(await content(tabId, session, "type", p)), trusted: false };
     }
@@ -711,8 +725,8 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
     case "page.select":
       return content(tabId, session, "select", p);
     case "page.press": {
-      if (p.ref || p.selector) await content(tabId, session, "focus", p);
-      if (await trustedReady(tabId, p)) {
+      const fo = p.ref || p.selector ? await content(tabId, session, "focus", p) : await content(tabId, session, "metrics", {});
+      if (!fo.hidden && (await trustedReady(tabId, p))) {
         for (const k of String(p.key).split(/\s+/).filter(Boolean)) await cdpKey(tabId, k);
         return { pressed: p.key, trusted: true };
       }

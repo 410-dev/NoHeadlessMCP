@@ -340,7 +340,7 @@ function locate(session: string, p: any) {
   const el = resolve(session, p);
   if (p.scroll !== false) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
   const rect = absRect(el);
-  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, rect, dpr: devicePixelRatio, scrollX, scrollY, desc: describe(el), visible: isVisible(el) };
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, rect, dpr: devicePixelRatio, scrollX, scrollY, desc: describe(el), visible: isVisible(el), hidden: document.visibilityState === "hidden" };
 }
 function mouse(el: Element, type: string, extra: any = {}) {
   const r = el.getBoundingClientRect();
@@ -388,7 +388,7 @@ function focusEl(session: string, p: any) {
       el.textContent = "";
     }
   }
-  return { desc: describe(el), editable: ed };
+  return { desc: describe(el), editable: ed, hidden: document.visibilityState === "hidden" };
 }
 function typeText(session: string, p: any) {
   const el = resolve(session, p) as HTMLElement;
@@ -637,7 +637,7 @@ async function handle(method: string, p: any, session: string): Promise<any> {
         return { ok: p.gone ? !present : present, url: location.href };
       }
       case "locate": return locate(session, p);
-      case "metrics": return { scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight, innerWidth, innerHeight, dpr: devicePixelRatio };
+      case "metrics": return { hidden: document.visibilityState === "hidden", scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight, innerWidth, innerHeight, dpr: devicePixelRatio };
       case "click": {
         const el = resolve(session, p);
         syntheticClick(el, !!p.double);

@@ -2,6 +2,10 @@
 // usage: node tests/e2e/run.mjs [--browser chrome|firefox] [--only substring]
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+const execFileP = promisify(execFile);
 import { existsSync, readFileSync, writeFileSync, statSync, rmSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
@@ -359,6 +363,48 @@ async function suite(browser, base) {
     } finally {
       await B.close();
     }
+  });
+  await test("MCP over streamable HTTP (+auth)", async () => {
+    const port = 17000 + Math.floor(Math.random() * 2000);
+    const proc = spawn(process.execPath, [NOHEAD, "mcp", "--http", "--port", String(port), "--token", "e2e-secret", "--browser", browser], { stdio: ["ignore", "ignore", "pipe"] });
+    try {
+      await new Promise((res, rej) => {
+        proc.stderr.on("data", (d) => String(d).includes("streamable HTTP") && res());
+        setTimeout(() => rej(new Error("http server did not start")), 5000);
+      });
+      const unauth = await fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", body: "{}" });
+      assert(unauth.status === 401, "expected 401");
+      const c = new Client({ name: "e2e-http", version: "0" });
+      await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: "Bearer e2e-secret" } } }));
+      const r = await c.callTool({ name: "tab_open", arguments: { url: `${base}/page2.html` } });
+      assert(!r.isError, r.content?.[0]?.text);
+      const s = await c.callTool({ name: "snapshot", arguments: {} });
+      has(s.content[0].text, "Second page");
+      await c.callTool({ name: "tab_close", arguments: {} });
+      await c.close();
+    } finally {
+      proc.kill();
+    }
+  });
+  await test("CLI: open/snapshot/media/download", async () => {
+    const cli = async (...a) => {
+      try {
+        return (await execFileP(process.execPath, [NOHEAD, ...a, "--browser", browser, "--session", `cli-e2e-${browser}`], { encoding: "utf8" })).stdout;
+      } catch (e) {
+        throw new Error(`nohead ${a.join(" ")}: ${e.stderr || e.message}`);
+      }
+    };
+    JSON.parse(await cli("open", `${base}/media.html`));
+    has(await cli("snapshot"), "Media fixture");
+    const m = JSON.parse(await cli("media", "--kind", "document", "--json"));
+    assert(m.items.length === 1 && m.items[0].url.endsWith("report.pdf"), "cli media");
+    const tsv = await cli("media", "--kind", "image", "--min-width", "1000", "--source", "dom");
+    has(tsv, "r-1600.png");
+    const sub = `cli-${browser}-${Date.now()}`;
+    const d = JSON.parse(await cli("media", "download", `${base}/files/archive.zip`, "-o", sub));
+    assert(d.ok === 1 && existsSync(d.results[0].path), JSON.stringify(d));
+    rmSync(d.dir, { recursive: true, force: true });
+    await cli("close");
   });
   await test("tab_close", async () => {
     const r = await call("tab_close");
