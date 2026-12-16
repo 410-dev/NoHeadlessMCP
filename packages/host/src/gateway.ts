@@ -500,13 +500,21 @@ export async function runGateway(args: string[]) {
     http.createServer(handler(true)).listen(publicPort, publicHost, () => console.error(`public listener (MCP + OAuth only) on http://${publicHost}:${publicPort}${publicUrls.length ? ` for ${publicUrls.join(", ")}` : ""}`));
 }
 
-export function gatewayCommand(args: string[]) {
+export async function gatewayCommand(args: string[]) {
   const sub = args[0];
   if (sub === "keys") return console.log(JSON.stringify(keysCommand(args.slice(1)), null, 2));
   if (sub === "link-token") return console.log(linkToken());
   if (sub === "totp") {
     const t = createTotp(DATA);
-    const [cmd, arg] = args.slice(1);
+    const [cmd, arg] = args.slice(1).filter((x) => x !== "--qr");
+    if (cmd === "setup" && args.includes("--qr")) {
+      // human-readable: QR code (scan with the authenticator app) + the secret for manual entry
+      const r = t.setup(arg);
+      const QRCode = (await import("qrcode")).default;
+      process.stdout.write("\n" + (await QRCode.toString(r.otpauth_uri, { type: "terminal", small: true, errorCorrectionLevel: "M" })) + "\n");
+      console.log(`  QR이 안 읽히면 '설정 키 입력'으로 추가하세요:  ${r.secret.replace(/(.{4})/g, "$1 ").trim()}\n  (계정 NoHeadless, 시간 기반, 6자리, 30초)\n`);
+      return;
+    }
     const out = cmd === "setup" ? t.setup(arg) : cmd === "activate" && arg ? t.activate(arg) : cmd === "reset" ? t.reset() : !cmd || cmd === "status" ? t.status() : null;
     if (!out) throw new Error("usage: nohead gateway totp status | setup [label] | activate <code> | reset");
     return console.log(JSON.stringify(out, null, 2));
