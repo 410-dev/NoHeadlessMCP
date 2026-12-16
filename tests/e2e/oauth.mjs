@@ -1,0 +1,96 @@
+// OAuth flow against a gateway's public URL, the way hosted MCP clients (Claude, ChatGPT) drive it:
+// discovery -> dynamic registration -> consent (admin key) -> code + PKCE -> MCP calls -> refresh -> revoke.
+// Opens no tabs. Usage:
+//   NOHEAD_ADMIN_KEY=nhk_... node tests/e2e/oauth.mjs https://browser-mcp.example.com [browser-spec]
+// (without NOHEAD_ADMIN_KEY it reads ~/.nohead/gateway-admin.key)
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const BASE = (process.argv[2] || process.env.NOHEAD_PUBLIC_URL || "").replace(/\/+$/, "");
+const SPEC = process.argv[3] || "chrome";
+if (!BASE) throw new Error("usage: node tests/e2e/oauth.mjs <public base url> [browser spec]");
+const ADMIN = (process.env.NOHEAD_ADMIN_KEY || readFileSync(join(homedir(), ".nohead", "gateway-admin.key"), "utf8")).trim();
+const REDIRECT = "http://127.0.0.1:53682/callback";
+
+let pass = 0, fail = 0;
+const ok = (name, cond, extra = "") => {
+  cond ? pass++ : fail++;
+  console.log(`${cond ? "PASS" : "FAIL"}  ${name}${extra ? "  " + extra : ""}`);
+};
+const form = (o) => new URLSearchParams(o).toString();
+const FORM = { "content-type": "application/x-www-form-urlencoded" };
+
+// 1. discovery
+const unauth = await fetch(`${BASE}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+const wa = unauth.headers.get("www-authenticate") || "";
+ok("401 with resource_metadata", unauth.status === 401 && wa.includes("resource_metadata="), wa);
+const prm = await (await fetch(wa.match(/resource_metadata="([^"]+)"/)[1])).json();
+ok("protected resource metadata", prm.resource === `${BASE}/mcp` && prm.authorization_servers?.[0] === BASE);
+const asm = await (await fetch(`${BASE}/.well-known/oauth-authorization-server`)).json();
+ok("authorization server metadata", asm.issuer === BASE && asm.code_challenge_methods_supported?.includes("S256") && !!asm.registration_endpoint);
+ok("admin UI not on public URL", (await fetch(`${BASE}/admin/`)).status === 404);
+ok("RPC not on public URL", (await fetch(`${BASE}/v1/rpc`, { method: "POST" })).status === 404);
+
+// 2. registration
+const reg = await (await fetch(asm.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "oauth-e2e", redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"] }) })).json();
+ok("dynamic registration", !!reg.client_id && !reg.client_secret, reg.client_id);
+const badReg = await fetch(asm.registration_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["http://evil.example/cb"] }) });
+ok("non-loopback http redirect rejected", badReg.status === 400);
+
+// 3. authorize + consent
+const verifier = randomBytes(32).toString("base64url");
+const challenge = createHash("sha256").update(verifier).digest("base64url");
+const state = randomBytes(8).toString("hex");
+const authUrl = `${asm.authorization_endpoint}?` + form({ response_type: "code", client_id: reg.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", state, scope: "browser", resource: `${BASE}/mcp` });
+const consent = await (await fetch(authUrl)).text();
+const reqId = consent.match(/name="req" value="([^"]+)"/)?.[1];
+ok("consent page", !!reqId && consent.includes("oauth-e2e"));
+ok(`consent lists ${SPEC}`, consent.includes(`value="${SPEC}"`));
+const noPkce = await fetch(authUrl.replace(/&code_challenge=[^&]+/, ""), { redirect: "manual" });
+ok("missing PKCE -> error redirect", noPkce.status === 302 && noPkce.headers.get("location").includes("error=invalid_request"));
+const wrong = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: "nhk_wrong", b: SPEC }), redirect: "manual" });
+ok("wrong admin key refused", wrong.status === 200 && (await wrong.text()).includes("관리자 키가 올바르지 않습니다"));
+const appr = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: ADMIN, b: SPEC }), redirect: "manual" });
+const loc = new URL(appr.headers.get("location") || "http://x/");
+ok("approve -> redirect with code", appr.status === 302 && loc.origin + loc.pathname === REDIRECT && loc.searchParams.get("state") === state && loc.searchParams.get("iss") === BASE && !!loc.searchParams.get("code"));
+const code = loc.searchParams.get("code");
+
+// 4. token
+const tokenReq = (o) => fetch(asm.token_endpoint, { method: "POST", headers: FORM, body: form(o) });
+const badVer = await tokenReq({ grant_type: "authorization_code", code: "nope", redirect_uri: REDIRECT, client_id: reg.client_id, code_verifier: verifier });
+ok("bad code -> invalid_grant", badVer.status === 400 && (await badVer.json()).error === "invalid_grant");
+const tok = await (await tokenReq({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: reg.client_id, code_verifier: verifier })).json();
+ok("code exchange", tok.access_token?.startsWith("nho_") && tok.refresh_token?.startsWith("nhr_") && tok.token_type === "Bearer");
+const replay = await tokenReq({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: reg.client_id, code_verifier: verifier });
+ok("code is single-use", replay.status === 400);
+
+// 5. MCP with the access token
+const mcp = async (accessToken) => {
+  const client = new Client({ name: "oauth-e2e", version: "0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), { requestInit: { headers: { authorization: `Bearer ${accessToken}` } } }));
+  return client;
+};
+const c1 = await mcp(tok.access_token);
+const tools = await c1.listTools();
+ok("MCP tools/list", tools.tools.some((t) => t.name === "snapshot"), `${tools.tools.length} tools`);
+const bl = await c1.callTool({ name: "browsers_list", arguments: {} });
+const text = bl.content?.[0]?.text || "";
+const shown = JSON.parse(text.match(/\[[\s\S]*\]/)?.[0] || "[]").map((b) => (b.label ? `${b.browser}:${b.label}` : b.browser));
+ok("browsers_list limited to the granted instance", shown.length > 0 && shown.every((s) => s === SPEC), JSON.stringify(shown));
+await c1.close();
+
+// 6. refresh + revoke
+const ref = await (await tokenReq({ grant_type: "refresh_token", refresh_token: tok.refresh_token, client_id: reg.client_id })).json();
+ok("refresh", ref.access_token?.startsWith("nho_") && ref.refresh_token !== tok.refresh_token);
+const oldRef = await tokenReq({ grant_type: "refresh_token", refresh_token: tok.refresh_token, client_id: reg.client_id });
+ok("old refresh token rotated out", oldRef.status === 400);
+await fetch(asm.revocation_endpoint, { method: "POST", headers: FORM, body: form({ token: ref.refresh_token, client_id: reg.client_id }) });
+const after = await fetch(`${BASE}/mcp`, { method: "POST", headers: { authorization: `Bearer ${ref.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "0" } } }) });
+ok("revoked grant -> 401 invalid_token", after.status === 401 && (after.headers.get("www-authenticate") || "").includes("invalid_token"));
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

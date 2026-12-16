@@ -1,4 +1,5 @@
 # NoHeadless gateway. Set TS_IP in .env to this machine's Tailscale IPv4 (see scripts/gateway-up.sh).
+# Public access (OAuth): scripts/expose.sh sets NOHEAD_PUBLIC_URLS and, for Cloudflare, COMPOSE_PROFILES/CLOUDFLARE_TUNNEL_TOKEN.
 services:
   gateway:
     build:
@@ -7,10 +8,26 @@ services:
     image: noheadless-gateway:latest
     container_name: noheadless-gateway
     restart: unless-stopped
+    environment:
+      NOHEAD_PUBLIC_PORT: "7335"
+      NOHEAD_PUBLIC_BIND: "0.0.0.0"
+      NOHEAD_PUBLIC_URLS: "${NOHEAD_PUBLIC_URLS:-}"
     volumes:
       - nohead-data:/data
     ports:
-      - "${TS_IP:-127.0.0.1}:${NOHEAD_PORT:-7333}:7333"   # API (MCP /mcp, JSON-RPC /v1/rpc) — tailnet only
+      - "${TS_IP:-127.0.0.1}:${NOHEAD_PORT:-7333}:7333"   # API (MCP /mcp, JSON-RPC /v1/rpc, admin UI) — tailnet only
       - "127.0.0.1:${NOHEAD_LINK_PORT:-7334}:7334"         # link from this machine's native hosts — loopback only
+      - "127.0.0.1:${NOHEAD_PUBLIC_HOST_PORT:-7335}:7335"  # public listener (MCP + OAuth only) — loopback, for Tailscale Funnel
+
+  # Cloudflare Tunnel -> public listener. Enabled with COMPOSE_PROFILES=cloudflare (scripts/expose.sh cloudflare on).
+  cloudflared:
+    image: cloudflare/cloudflared:2026.2.0
+    container_name: noheadless-cloudflared
+    profiles: ["cloudflare"]
+    restart: unless-stopped
+    depends_on: [gateway]
+    command: ["tunnel", "--no-autoupdate", "--url", "http://gateway:7335", "run"]
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
 volumes:
   nohead-data:

@@ -16,6 +16,7 @@ import { VERSION, selectBrowser } from "@nohead/protocol";
 import { buildServer, type Backend } from "./mcp.js";
 import { NoHeadError } from "./client.js";
 import { ADMIN_HTML } from "./admin-ui.js";
+import { createOAuth, type Instance } from "./oauth.js";
 
 const DATA = process.env.NOHEAD_DATA || join(homedir(), ".nohead", "gateway");
 const KEYS_PATH = join(DATA, "keys.json");
@@ -23,7 +24,7 @@ const LINK_TOKEN_PATH = join(DATA, "link-token");
 const ACCESS_LOG = join(DATA, "access.log");
 
 // ------------------------------------------------------------------ API keys
-interface ApiKey {
+export interface ApiKey {
   id: string;
   name: string;
   hash: string;
@@ -31,6 +32,8 @@ interface ApiKey {
   created: string;
   browsers?: string[]; // restrict to these browsers
   admin?: boolean; // may use the admin UI / API
+  instances?: string[]; // OAuth grants: exact browser instances ("chrome" = unlabeled Chrome, "chrome:main")
+  oauth?: boolean;
 }
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 function loadKeys(): ApiKey[] {
@@ -169,8 +172,9 @@ class Link {
   }
 }
 const links: Link[] = [];
-function liveLinks(allowed?: string[]) {
-  return links.filter((l) => l.alive && (!allowed || allowed.includes(l.browser)));
+const specOf = (l: Link) => (l.label ? `${l.browser}:${l.label}` : l.browser);
+function liveLinks(key?: ApiKey) {
+  return links.filter((l) => l.alive && (!key?.browsers || key.browsers.includes(l.browser)) && (!key?.instances || key.instances.includes(specOf(l))));
 }
 
 /** Backend for MCP tools / RPC calls that routes through a browser link. */
@@ -181,8 +185,9 @@ class RemoteBackend implements Backend {
     if (browser && key.browsers && !key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${key.name}" may not use ${browser}`);
   }
   pick(): Link {
-    const ls = liveLinks(this.key.browsers);
-    const l = selectBrowser([...ls].reverse(), this.browser);
+    const ls = liveLinks(this.key);
+    // keys limited to specific instances (OAuth) fall back to their first allowed instance when none is named
+    const l = selectBrowser([...ls].reverse(), this.browser) ?? (!this.browser && this.key.instances ? ls[ls.length - 1] : undefined);
     if (!l) throw new NoHeadError("no_browser", `no connected browser${this.browser ? ` "${this.browser}"` : ""} (available: ${ls.map((x) => (x.label ? `${x.browser}:${x.label}` : x.browser)).join(", ") || "none"})`);
     return l;
   }
@@ -194,7 +199,7 @@ class RemoteBackend implements Backend {
     return l.rpc(this.cid, this.session, this.key.name, this.persistent, method, params);
   }
   async listBrowsers() {
-    return liveLinks(this.key.browsers).map((l) => ({ browser: l.browser, label: l.label, hostname: l.hostname, pid: l.info.pid, version: l.info.version, extension: l.info.extension }));
+    return liveLinks(this.key).map((l) => ({ browser: l.browser, label: l.label, hostname: l.hostname, pid: l.info.pid, version: l.info.version, extension: l.info.extension }));
   }
   async select(browser: string) {
     if (this.key.browsers && !this.key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${this.key.name}" may not use ${browser}`);
@@ -212,7 +217,17 @@ export async function runGateway(args: string[]) {
   const httpHost = opt("--host", process.env.NOHEAD_BIND || "0.0.0.0")!;
   const linkPort = Number(opt("--link-port", process.env.NOHEAD_LINK_PORT || "7334"));
   const linkHost = opt("--link-host", process.env.NOHEAD_LINK_BIND || "0.0.0.0")!;
+  // public listener: only MCP + OAuth, meant to sit behind Tailscale Funnel / Cloudflare Tunnel (bind it to loopback)
+  const publicPort = Number(opt("--public-port", process.env.NOHEAD_PUBLIC_PORT || "0"));
+  const publicHost = opt("--public-host", process.env.NOHEAD_PUBLIC_BIND || "127.0.0.1")!;
+  const publicUrls = (opt("--public-url", process.env.NOHEAD_PUBLIC_URLS) || "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
   const token = linkToken();
+  const oauth = createOAuth({
+    dataDir: DATA,
+    findKey,
+    access,
+    instances: (): Instance[] => liveLinks().map((l) => ({ spec: specOf(l), browser: l.browser, label: l.label, hostname: l.hostname })),
+  });
   if (!loadKeys().length) console.error("warning: no API keys yet. Create one with: nohead gateway keys add <name>");
 
   // link listener
@@ -275,7 +290,23 @@ export async function runGateway(args: string[]) {
   const keyFrom = (req: http.IncomingMessage) => {
     const auth = req.headers.authorization;
     const raw = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : (req.headers["x-api-key"] as string | undefined);
-    return findKey(raw);
+    return findKey(raw) ?? oauth.authenticate(raw);
+  };
+  const first = (v: unknown) => String(Array.isArray(v) ? v[0] : (v ?? "")).split(",")[0].trim();
+  /** Origin the client used to reach us; on the public listener it must be one of the configured public URLs. */
+  const baseUrl = (req: http.IncomingMessage, pub: boolean) => {
+    const host = first(req.headers["x-forwarded-host"]) || first(req.headers.host);
+    if (pub) {
+      const m = publicUrls.find((u) => new URL(u).host.toLowerCase() === host.toLowerCase());
+      return m ?? publicUrls[0] ?? `https://${host}`;
+    }
+    return `${first(req.headers["x-forwarded-proto"]) || "http"}://${host || `127.0.0.1:${httpPort}`}`;
+  };
+  const corsMcp = (res: http.ServerResponse) => {
+    res.setHeader("access-control-allow-origin", "*");
+    res.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
+    res.setHeader("access-control-allow-headers", "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id, x-nohead-browser");
+    res.setHeader("access-control-expose-headers", "mcp-session-id, www-authenticate");
   };
   const sendJson = (res: http.ServerResponse, code: number, obj: any) => {
     res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(obj));
@@ -292,10 +323,17 @@ export async function runGateway(args: string[]) {
     return s ? JSON.parse(s) : undefined;
   };
 
-  const srv = http.createServer(async (req, res) => {
+  const handler = (pub: boolean) => async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const url = new URL(req.url || "/", "http://x");
     try {
-      if (url.pathname === "/health") return sendJson(res, 200, { ok: true, version: VERSION, browsers: liveLinks().map((l) => l.browser) });
+      if (url.pathname === "/health") return sendJson(res, 200, pub ? { ok: true } : { ok: true, version: VERSION, browsers: liveLinks().map((l) => l.browser) });
+      if (await oauth.handle(req, res, url, baseUrl(req, pub))) return;
+      if (url.pathname === "/mcp") {
+        corsMcp(res);
+        if (req.method === "OPTIONS") return void res.writeHead(204).end();
+      }
+      // the public listener (Funnel / Cloudflare Tunnel) only serves MCP and OAuth
+      if (pub && url.pathname !== "/mcp") return sendJson(res, 404, { error: "not found" });
       if (url.pathname === "/" || url.pathname === "/admin" || url.pathname === "/admin/") {
         if (url.pathname === "/") {
           res.writeHead(302, { location: "/admin/" }).end();
@@ -305,16 +343,18 @@ export async function runGateway(args: string[]) {
         return;
       }
       const key = keyFrom(req);
+      const ip = pub ? first(req.headers["cf-connecting-ip"]) || first(req.headers["x-forwarded-for"]) || req.socket.remoteAddress : req.socket.remoteAddress;
       if (!key) {
-        access({ ip: req.socket.remoteAddress, path: url.pathname, status: 401 });
-        res.writeHead(401, { "www-authenticate": 'Bearer realm="noheadless"' }).end("unauthorized");
+        access({ ip, path: url.pathname, status: 401, ...(pub ? { public: true } : {}) });
+        const sent = /^Bearer\s/.test(req.headers.authorization || "") || !!req.headers["x-api-key"];
+        res.writeHead(401, { "content-type": "application/json", "www-authenticate": oauth.wwwAuthenticate(baseUrl(req, pub), url.pathname, sent) }).end(JSON.stringify({ error: sent ? "invalid_token" : "unauthorized" }));
         return;
       }
       const browser = (req.headers["x-nohead-browser"] as string) || url.searchParams.get("browser") || undefined;
 
       if (url.pathname.startsWith("/admin/api/")) {
         if (!key.admin) return sendJson(res, 403, { error: "admin key required" });
-        access({ ip: req.socket.remoteAddress, key: key.name, admin: req.method + " " + url.pathname });
+        access({ ip, key: key.name, admin: req.method + " " + url.pathname });
         return adminApi(req, res, url, key);
       }
 
@@ -327,7 +367,7 @@ export async function runGateway(args: string[]) {
         const name = ((req.headers["x-nohead-session"] as string) || "rpc").replace(/[^\w.:-]/g, "_").slice(0, 48);
         const session = `${key.name}/${name}`;
         const bk = `${session}|${browser ?? ""}`;
-        access({ ip: req.socket.remoteAddress, key: key.name, session, method: body?.method });
+        access({ ip, key: key.name, session, method: body?.method });
         try {
           let be = rpcBackends.get(bk);
           if (!be) rpcBackends.set(bk, (be = new RemoteBackend(key, session, browser, true)));
@@ -339,6 +379,7 @@ export async function runGateway(args: string[]) {
       }
 
       if (url.pathname === "/mcp") {
+        if (key.oauth || pub) access({ ip, key: key.name, mcp: req.method, ...(pub ? { public: true } : {}) });
         const body = req.method === "POST" ? await readBody(req) : undefined;
         const sid = req.headers["mcp-session-id"] as string | undefined;
         let entry = sid ? mcpSessions.get(sid) : undefined;
@@ -358,7 +399,7 @@ export async function runGateway(args: string[]) {
           };
           await buildServer(backend).connect(t);
           entry = { t, backend, key: key.id, lastSeen: Date.now() };
-          access({ ip: req.socket.remoteAddress, key: key.name, mcp: "initialize", session: backend.session });
+          access({ ip, key: key.name, mcp: "initialize", session: backend.session });
         }
         entry.lastSeen = Date.now();
         await entry.t.handleRequest(req, res, body);
@@ -368,7 +409,8 @@ export async function runGateway(args: string[]) {
     } catch (e: any) {
       if (!res.headersSent) sendJson(res, 500, { error: String(e?.message ?? e) });
     }
-  });
+  };
+  const srv = http.createServer(handler(false));
   // ---------------- admin API
   const adminCall = (l: Link, key: ApiKey, method: string, params: any = {}) => l.rpc(`admin-${key.id}`, `admin/${key.name}`, key.name, true, method, params, true);
   async function adminApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL, key: ApiKey) {
@@ -403,6 +445,11 @@ export async function runGateway(args: string[]) {
           if (parts[1] === key.name) return bad(400, "you can't revoke the key you are signed in with");
           return ok(revokeKey(decodeURIComponent(parts[1])));
         }
+      }
+      if (parts[0] === "oauth") {
+        if (req.method === "GET" && !parts[1]) return ok({ ...oauth.list(), publicUrls });
+        if (req.method === "DELETE" && parts[1] === "grants" && parts[2]) return ok(oauth.revokeGrant(decodeURIComponent(parts[2])));
+        if (req.method === "DELETE" && parts[1] === "clients" && parts[2]) return ok(oauth.deleteClient(decodeURIComponent(parts[2])));
       }
       if (parts[0] === "hosts" && parts[1] && parts[2] === "policy") {
         const l = findLink(decodeURIComponent(parts[1]));
@@ -449,11 +496,20 @@ export async function runGateway(args: string[]) {
   }
 
   srv.listen(httpPort, httpHost, () => console.error(`noheadless gateway ${VERSION} on http://${httpHost}:${httpPort} (MCP: /mcp, RPC: /v1/rpc)`));
+  if (publicPort)
+    http.createServer(handler(true)).listen(publicPort, publicHost, () => console.error(`public listener (MCP + OAuth only) on http://${publicHost}:${publicPort}${publicUrls.length ? ` for ${publicUrls.join(", ")}` : ""}`));
 }
 
 export function gatewayCommand(args: string[]) {
   const sub = args[0];
   if (sub === "keys") return console.log(JSON.stringify(keysCommand(args.slice(1)), null, 2));
   if (sub === "link-token") return console.log(linkToken());
+  if (sub === "oauth") {
+    const o = createOAuth({ dataDir: DATA, findKey, access, instances: () => [] });
+    const [cmd, id] = args.slice(1);
+    const out = cmd === "revoke" && id ? o.revokeGrant(id) : cmd === "delete-client" && id ? o.deleteClient(id) : !cmd || cmd === "list" ? o.list() : null;
+    if (!out) throw new Error("usage: nohead gateway oauth list | revoke <grant id|name> | delete-client <client_id>");
+    return console.log(JSON.stringify(out, null, 2));
+  }
   return runGateway(args[0] === "serve" ? args.slice(1) : args);
 }

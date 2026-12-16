@@ -13,7 +13,7 @@ RUN mkdir -p /data /app && chown node:node /data
 COPY --from=build /src/packages/host/dist/nohead.mjs /app/nohead.mjs
 USER node
 VOLUME ["/data"]
-EXPOSE 7333 7334
+EXPOSE 7333 7334 7335
 HEALTHCHECK --interval=30s --timeout=3s CMD node -e "fetch('http://127.0.0.1:7333/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 ENTRYPOINT ["node", "/app/nohead.mjs", "gateway"]
 CMD ["serve"]

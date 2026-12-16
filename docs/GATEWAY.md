@@ -99,6 +99,61 @@ curl -s http://m1max.<tailnet>.ts.net:7333/v1/rpc -H "Authorization: Bearer nhk_
 
 `X-Nohead-Session` names a persistent session: the same name reuses the same tabs across requests.
 
+## Public access with OAuth (Claude, ChatGPT, …)
+
+Hosted clients such as Claude (claude.ai, Desktop, mobile) and ChatGPT connect from their own servers. They need a **public HTTPS URL** and **OAuth**; they can't send a static API key. For them the gateway has a second, **public listener** (container port `7335`, published on `127.0.0.1` only). It serves nothing but:
+
+* `/mcp` (OAuth access tokens and API keys are both accepted)
+* `/.well-known/oauth-protected-resource[/mcp]` and `/.well-known/oauth-authorization-server` (RFC 9728 / RFC 8414)
+* `/oauth/register` (dynamic client registration, RFC 7591), `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`
+* `/health` (returns only `{"ok":true}`)
+
+The admin UI and `/v1/rpc` are **not** reachable there. They stay on the tailnet listener.
+
+```
+Claude / ChatGPT ──HTTPS──▶ Tailscale Funnel ─────┐
+                 ──HTTPS──▶ Cloudflare Tunnel ────┼─▶ gateway :7335 (MCP + OAuth only)
+                                                  │
+tailnet agents ─────────HTTP (API key)─────────▶ gateway :7333 (MCP, RPC, admin UI)
+```
+
+### Turning it on
+
+```bash
+scripts/expose.sh funnel on                              # https://<machine>.<tailnet>.ts.net/mcp
+scripts/expose.sh cloudflare setup browser-mcp.example.com   # tunnel "noheadless" + DNS record + cloudflared container
+scripts/expose.sh status
+scripts/expose.sh funnel off | cloudflare off | cloudflare on
+```
+
+* `funnel on` runs `tailscale funnel --bg --https=443 http://127.0.0.1:7335`. The tailnet needs Funnel enabled in its ACL policy.
+* `cloudflare setup` needs `cloudflared tunnel login` once (it runs it if `~/.cloudflared/cert.pem` is missing). It creates the tunnel, adds the DNS record, and stores the **tunnel token** (not the account certificate) in `.env` as `CLOUDFLARE_TUNNEL_TOKEN`. The `cloudflared` compose service (profile `cloudflare`) then forwards every request to `http://gateway:7335`.
+* Both write the public origins to `NOHEAD_PUBLIC_URLS` in `.env`. The gateway uses that list as the OAuth issuer for each hostname; requests for any other host get the first URL.
+
+### Authorizing a client
+
+1. Add `https://<public host>/mcp` as a custom connector in the client.
+2. The client registers itself and opens the gateway's **approval page**.
+3. Pick the browser instances it may use. Unlabeled instances are preselected; labeled ones (e.g. `chrome:main`, your logged-in profile) must be ticked explicitly.
+4. Type an **admin API key** and approve.
+
+The client receives a 1-hour access token (`nho_…`) and a 30-day rotating refresh token (`nhr_…`). Tune with `NOHEAD_OAUTH_ACCESS_MINUTES` / `NOHEAD_OAUTH_REFRESH_DAYS`. A grant behaves like a non-admin API key that can only see the instances you picked. Its tabs live in their own session namespace (`oauth-<client>-xxxx/…`).
+
+* PKCE (`S256`) is required. Redirect URIs must be `https`, `http` loopback, or a private-use scheme.
+* Five wrong admin keys from one IP (or 30 in total) lock the approval page for 10 minutes.
+* Grants and clients are listed, revoked and deleted on the admin UI's **OAuth** page, or with `docker exec noheadless-gateway node /app/nohead.mjs gateway oauth list | revoke <grant> | delete-client <client_id>`. They're stored hashed in `/data/oauth.json`.
+
+### Client setup
+
+| client | how |
+|---|---|
+| Claude (claude.ai, Desktop, mobile) | Settings → Connectors → *Add custom connector* → URL `https://<public host>/mcp`. Leave the OAuth client ID/secret empty (dynamic registration). |
+| ChatGPT | Settings → Apps & Connectors → Advanced → turn on *Developer mode*. Create a connector with the URL `https://<public host>/mcp` and authentication *OAuth*. |
+| Gemini CLI | `~/.gemini/settings.json`: `{"mcpServers":{"noheadless":{"httpUrl":"https://<public host>/mcp"}}}` (it discovers OAuth by itself). On the tailnet you can use `"httpUrl":"http://<machine>:7333/mcp","headers":{"Authorization":"Bearer nhk_..."}` instead. |
+| Local LLM apps (LM Studio, Open WebUI, …) | Use a Streamable HTTP MCP entry with the URL `http://<machine>.<tailnet>.ts.net:7333/mcp` and header `Authorization: Bearer nhk_...`. Apps that only speak stdio can run `nohead mcp` with `NOHEAD_URL` / `NOHEAD_API_KEY` set. |
+
+Test the whole flow (it opens no tabs): `node tests/e2e/oauth.mjs https://<public host> chrome`.
+
 ## Endpoints
 
 | path | auth | |
@@ -106,7 +161,8 @@ curl -s http://m1max.<tailnet>.ts.net:7333/v1/rpc -H "Authorization: Bearer nhk_
 | `GET /health` | none | version and linked browsers |
 | `GET /v1/browsers` | key | linked browsers visible to this key |
 | `POST /v1/rpc` | key | a single JSON-RPC call (see `docs/API.md`) |
-| `POST/GET/DELETE /mcp` | key | MCP Streamable HTTP |
+| `POST/GET/DELETE /mcp` | key or OAuth token | MCP Streamable HTTP |
+| `/.well-known/oauth-*`, `/oauth/*` | none / OAuth | OAuth 2.1 server (also on the public listener) |
 
 ## Operations
 

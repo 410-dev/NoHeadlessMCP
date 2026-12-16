@@ -9,6 +9,7 @@
     "test:e2e": "node tests/e2e/run.mjs",
     "test:ttl": "node tests/e2e/ttl.mjs",
     "test:gateway": "node tests/e2e/gateway.mjs",
+    "test:oauth": "node tests/e2e/oauth.mjs",
     "fixtures": "node tests/fixtures/server.mjs"
   },
   "devDependencies": {

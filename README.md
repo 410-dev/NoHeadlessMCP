@@ -154,6 +154,12 @@ The gateway also serves an **admin web UI** at `/admin` (admin API key). It has 
 
 See [docs/GATEWAY.md](docs/GATEWAY.md).
 
+### Public URL with OAuth (Claude, ChatGPT, Gemini)
+
+`scripts/expose.sh funnel on` (Tailscale Funnel) and/or `scripts/expose.sh cloudflare setup <hostname>` (Cloudflare Tunnel) publish a **separate, MCP-and-OAuth-only listener**. The admin UI and RPC stay on the tailnet.
+
+Hosted clients add `https://<host>/mcp` as a custom connector. They register themselves through OAuth 2.1: dynamic registration, then PKCE. You approve each client on the gateway's page with an admin key and choose which browser instances it may use. See [docs/GATEWAY.md](docs/GATEWAY.md#public-access-with-oauth-claude-chatgpt-).
+
 ## CLI
 
 ```bash
@@ -242,6 +248,7 @@ The file is reloaded automatically when it changes.
 
 * The native host only accepts the NoHeadless extension IDs (`allowed_origins` / `allowed_extensions`). Its socket lives in `~/.nohead/sock/` with mode `0600`.
 * HTTP MCP requires a bearer token and binds to `127.0.0.1` by default.
+* The public listener (Funnel / Cloudflare) serves only `/mcp` and OAuth. Each OAuth client must be approved with an admin key and is limited to the browser instances picked at approval.
 * Agents get their own window per session. Your tabs are off-limits unless you grant them (popup) or enable `allowUserTabs`. A session can't touch another session's tabs.
 * Password and credit-card fields are masked in snapshots. `evaluate` is off by default. Every call is audited.
 * On Chrome, trusted input uses `chrome.debugger`, so Chrome shows its "is debugging this browser" bar on agent tabs.
@@ -254,6 +261,7 @@ node tests/e2e/run.mjs --browser chrome --only media
 python3 -I tests/e2e/python_smoke.py
 node tests/e2e/ttl.mjs                                   # tab TTL / cap / persistence
 NOHEAD_URL=http://<gw>:7333 node tests/e2e/gateway.mjs   # gateway auth/isolation/admin tests
+node tests/e2e/oauth.mjs https://<public host> chrome      # OAuth discovery/registration/consent/PKCE/refresh/revoke
 ```
 
 The suite starts a local fixture server and drives the real browsers over MCP. It has 37 tests per browser, covering:

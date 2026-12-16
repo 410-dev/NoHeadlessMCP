@@ -80,6 +80,7 @@ tr:last-child td{border-bottom:0}
     <button data-v="policy">설정</button>
     <button data-v="tabs">에이전트 탭</button>
     <button data-v="keys">API 키</button>
+    <button data-v="oauth">OAuth</button>
     <button data-v="access">접근 기록</button>
   </nav>
   <main>
@@ -156,6 +157,12 @@ tr:last-child td{border-bottom:0}
       <div class="card"><h2>발급된 키</h2><div class="tw"><table id="keysTbl"></table></div></div>
     </section>
 
+    <section data-view="oauth" class="hidden">
+      <div class="card"><h2>공개 주소</h2><p class="hint">Claude, ChatGPT 같은 호스팅 클라이언트에는 아래 주소 뒤에 <span class="mono">/mcp</span>를 붙여 커넥터로 추가합니다. 승인 화면에서 관리자 키를 입력하고 허용할 브라우저를 고릅니다.</p><div id="pubUrls"></div></div>
+      <div class="card"><div class="row"><h2>승인된 접근 (grant)</h2><button class="btn sm right" id="oauthRefresh">새로고침</button></div><p class="hint">철회하면 해당 클라이언트의 토큰이 즉시 무효가 됩니다.</p><div class="tw"><table id="grantsTbl"></table></div></div>
+      <div class="card"><h2>등록된 클라이언트</h2><p class="hint">동적 등록(RFC 7591)으로 만들어진 클라이언트입니다. 삭제하면 그 클라이언트의 승인도 모두 철회됩니다.</p><div class="tw"><table id="clientsTbl"></table></div></div>
+    </section>
+
     <section data-view="access" class="hidden">
       <div class="card"><div class="row"><h2>접근 기록</h2><button class="btn sm right" id="accessRefresh">새로고침</button></div><p class="hint">최근 200건 (게이트웨이 기준).</p><div class="tw"><table id="accessTbl"></table></div></div>
     </section>
@@ -212,7 +219,7 @@ tr:last-child td{border-bottom:0}
     $$("#nav button").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
     $$("[data-view]").forEach((s) => s.classList.toggle("hidden", s.dataset.view !== v));
     clearInterval(tabsTimer);
-    ({ overview: loadOverview, policy: loadPolicyView, tabs: loadTabs, keys: loadKeys, access: loadAccess })[v]();
+    ({ overview: loadOverview, policy: loadPolicyView, tabs: loadTabs, keys: loadKeys, oauth: loadOAuth, access: loadAccess })[v]();
     if (v === "tabs") tabsTimer = setInterval(loadTabs, 10000);
   }
   $$("#nav button").forEach((b) => (b.onclick = () => show(b.dataset.v)));
@@ -322,10 +329,26 @@ tr:last-child td{border-bottom:0}
     } catch (err) { if (err.message !== "auth") toast(err.message, true); }
   };
 
+  // ---------- oauth
+  async function loadOAuth() {
+    const o = await api("oauth");
+    $("#pubUrls").innerHTML = o.publicUrls.length ? o.publicUrls.map((u) => `<div class="mono" style="padding:3px 0">${esc(u)}/mcp</div>`).join("") : `<p class="muted">공개 주소가 설정되지 않았습니다 (<span class="mono">scripts/expose.sh</span>).</p>`;
+    $("#grantsTbl").innerHTML = o.grants.length ? `<tr><th>이름</th><th>클라이언트</th><th>브라우저</th><th>승인</th><th>마지막 사용</th><th>갱신 만료</th><th></th></tr>` + o.grants.map((g) => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(g.client_name)}</td><td>${g.browsers.map((b) => `<span class="pill ${b.includes(":") ? "warn" : "gray"}">${esc(b)}</span>`).join(" ")}</td><td class="muted">${esc(fmtTime(g.created))}</td><td class="muted">${esc(rel(g.last_used))}</td><td class="muted">${esc(rel(g.refresh_expires))}</td><td><button class="btn sm danger" data-grant="${esc(g.id)}" data-n="${esc(g.name)}">철회</button></td></tr>`).join("") : `<tr><td class="empty">승인된 접근이 없습니다.</td></tr>`;
+    $("#clientsTbl").innerHTML = o.clients.length ? `<tr><th>이름</th><th>client_id</th><th>redirect</th><th>승인 수</th><th>등록</th><th></th></tr>` + o.clients.map((c) => `<tr><td>${esc(c.client_name)}</td><td class="mono">${esc(c.client_id)}</td><td class="mono ellip" title="${esc(c.redirect_uris.join(" "))}">${esc(c.redirect_uris.join(" "))}</td><td>${esc(c.grants)}</td><td class="muted">${esc(fmtTime(c.created))}</td><td><button class="btn sm danger" data-client="${esc(c.client_id)}" data-n="${esc(c.client_name)}">삭제</button></td></tr>`).join("") : `<tr><td class="empty">등록된 클라이언트가 없습니다.</td></tr>`;
+  }
+  $("#oauthRefresh").onclick = loadOAuth;
+  $("[data-view=oauth]").onclick = async (e) => {
+    const b = e.target.closest("button[data-grant],button[data-client]"); if (!b) return;
+    const isGrant = !!b.dataset.grant;
+    if (!confirm(isGrant ? `'${b.dataset.n}' 접근을 철회할까요?` : `'${b.dataset.n}' 클라이언트와 그 승인을 모두 삭제할까요?`)) return;
+    try { await api(isGrant ? "oauth/grants/" + encodeURIComponent(b.dataset.grant) : "oauth/clients/" + encodeURIComponent(b.dataset.client), { method: "DELETE" }); toast(isGrant ? "철회했습니다" : "삭제했습니다"); loadOAuth(); }
+    catch (err) { if (err.message !== "auth") toast(err.message, true); }
+  };
+
   // ---------- access
   async function loadAccess() {
     const { entries } = await api("access?limit=200");
-    $("#accessTbl").innerHTML = entries.length ? `<tr><th>시각</th><th>키</th><th>IP</th><th>내용</th></tr>` + entries.map((e) => `<tr><td class="muted" style="white-space:nowrap">${esc(fmtTime(e.ts))}</td><td>${e.status === 401 ? `<span class="pill bad">거부</span>` : esc(e.key || "")}</td><td class="mono">${esc(e.ip || "")}</td><td class="mono ellip">${esc(e.admin || e.method || e.mcp || e.path || "")}${e.session ? ` <span class="muted">${esc(e.session)}</span>` : ""}</td></tr>`).join("") : `<tr><td class="empty">기록이 없습니다.</td></tr>`;
+    $("#accessTbl").innerHTML = entries.length ? `<tr><th>시각</th><th>키</th><th>IP</th><th>내용</th></tr>` + entries.map((e) => `<tr><td class="muted" style="white-space:nowrap">${esc(fmtTime(e.ts))}</td><td>${e.status === 401 ? `<span class="pill bad">거부</span>` : esc(e.key || "")}</td><td class="mono">${esc(e.ip || "")}</td><td class="mono ellip">${esc(e.admin || e.method || (e.oauth ? "oauth " + e.oauth + (e.client ? " · " + e.client : "") : "") || (e.mcp ? "mcp " + e.mcp : "") || e.path || "")}${e.public ? ` <span class="pill gray">공개</span>` : ""}${""}${e.session ? ` <span class="muted">${esc(e.session)}</span>` : ""}</td></tr>`).join("") : `<tr><td class="empty">기록이 없습니다.</td></tr>`;
   }
   $("#accessRefresh").onclick = loadAccess;
 

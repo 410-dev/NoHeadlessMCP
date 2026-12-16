@@ -14,6 +14,8 @@ Servers:
   nohead mcp [--browser chrome|firefox] [--session NAME]         MCP over stdio
   nohead mcp --http --token SECRET [--port 7333] [--host 127.0.0.1]
   nohead gateway [--port 7333] [--link-port 7334]                 network gateway (API keys; see docs/GATEWAY.md)
+       [--public-port 7335 --public-url https://a,https://b]     + public MCP/OAuth-only listener (for Funnel / Cloudflare Tunnel)
+  nohead gateway oauth list | oauth revoke <grant> | oauth delete-client <client_id>
   nohead gateway keys add <name> [--browsers chrome,firefox] | keys list | keys revoke <name>
   nohead gateway link-token                                       print the token native hosts use to link
   nohead link set <tcp://host:7334> <link-token> | link off | link status   connect this machine's browsers to a gateway
