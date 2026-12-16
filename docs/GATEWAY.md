@@ -130,15 +130,30 @@ scripts/expose.sh funnel off | cloudflare off | cloudflare on
 * `cloudflare setup` needs `cloudflared tunnel login` once (it runs it if `~/.cloudflared/cert.pem` is missing). It creates the tunnel, adds the DNS record, and stores the **tunnel token** (not the account certificate) in `.env` as `CLOUDFLARE_TUNNEL_TOKEN`. The `cloudflared` compose service (profile `cloudflare`) then forwards every request to `http://gateway:7335`.
 * Both write the public origins to `NOHEAD_PUBLIC_URLS` in `.env`. The gateway uses that list as the OAuth issuer for each hostname; requests for any other host get the first URL.
 
+### Second factor (TOTP)
+
+```bash
+scripts/totp-setup.sh            # shows the secret (and a QR code if qrencode is installed) once, then asks for a code to activate
+scripts/totp-setup.sh status
+scripts/totp-setup.sh reset      # existing grants stay; new approvals are blocked until it's set up again
+```
+
+The secret lives in the gateway volume (`/data/totp.json`). The same commands are available as `nohead gateway totp status|setup|activate <code>|reset`.
+
 ### Authorizing a client
 
 1. Add `https://<public host>/mcp` as a custom connector in the client.
 2. The client registers itself and opens the gateway's **approval page**.
 3. Pick the browser instances it may use. Unlabeled instances are preselected; labeled ones (e.g. `chrome:main`, your logged-in profile) must be ticked explicitly.
-4. Type an **admin API key** and approve.
+4. Type an **admin API key** and the **6-digit code from your authenticator app** (TOTP), then approve.
 
 The client receives a 1-hour access token (`nho_…`) and a 30-day rotating refresh token (`nhr_…`). Tune with `NOHEAD_OAUTH_ACCESS_MINUTES` / `NOHEAD_OAUTH_REFRESH_DAYS`. A grant behaves like a non-admin API key that can only see the instances you picked. Its tabs live in their own session namespace (`oauth-<client>-xxxx/…`).
 
+* **Two factors.** The approval needs both the admin key and a TOTP code.
+  * Until TOTP is set up, new approvals are **blocked**. Set `NOHEAD_OAUTH_REQUIRE_TOTP=0` to allow the admin key alone.
+  * Each code (30-second step) can approve only once.
+  * A failed attempt doesn't say which factor was wrong.
+  * This matters when the connector is registered in a shared workspace (e.g. a Claude Team organization): every member sees it and can start the OAuth flow, but only someone holding both factors can finish it. Each member's tokens are their own, so approving for yourself grants nothing to the others.
 * PKCE (`S256`) is required. Redirect URIs must be `https`, `http` loopback, or a private-use scheme.
 * Five wrong admin keys from one IP (or 30 in total) lock the approval page for 10 minutes.
 * Grants and clients are listed, revoked and deleted on the admin UI's **OAuth** page, or with `docker exec noheadless-gateway node /app/nohead.mjs gateway oauth list | revoke <grant> | delete-client <client_id>`. They're stored hashed in `/data/oauth.json`.
@@ -152,7 +167,7 @@ The client receives a 1-hour access token (`nho_…`) and a 30-day rotating refr
 | Gemini CLI | `~/.gemini/settings.json`: `{"mcpServers":{"noheadless":{"httpUrl":"https://<public host>/mcp"}}}` (it discovers OAuth by itself). On the tailnet you can use `"httpUrl":"http://<machine>:7333/mcp","headers":{"Authorization":"Bearer nhk_..."}` instead. |
 | Local LLM apps (LM Studio, Open WebUI, …) | Use a Streamable HTTP MCP entry with the URL `http://<machine>.<tailnet>.ts.net:7333/mcp` and header `Authorization: Bearer nhk_...`. Apps that only speak stdio can run `nohead mcp` with `NOHEAD_URL` / `NOHEAD_API_KEY` set. |
 
-Test the whole flow (it opens no tabs): `node tests/e2e/oauth.mjs https://<public host> chrome`.
+Test the whole flow (it opens no tabs): `NOHEAD_TOTP_SECRET=<base32> node tests/e2e/oauth.mjs https://<public host> chrome`.
 
 ## Endpoints
 

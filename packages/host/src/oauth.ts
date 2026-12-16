@@ -8,7 +8,7 @@
 // Consent is given on the gateway's own page by typing an *admin* API key and picking which browser instances
 // the client may drive. A grant then acts like a non-admin API key restricted to exactly those instances.
 import type http from "node:http";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ApiKey } from "./gateway.js";
@@ -47,6 +47,122 @@ interface Grant {
 interface Store {
   clients: Client[];
   grants: Grant[];
+}
+
+// ---------------------------------------------------------------- TOTP (second factor on the consent page)
+// RFC 6238: SHA-1, 6 digits, 30 s steps, ±1 step tolerance, and a code (step) can't be used twice.
+const TOTP_REQUIRED = process.env.NOHEAD_OAUTH_REQUIRE_TOTP !== "0";
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function b32encode(buf: Buffer) {
+  let bits = 0, val = 0, out = "";
+  for (const b of buf) {
+    val = ((val << 8) | b) & 0xffff;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32[(val >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += B32[(val << (5 - bits)) & 31];
+  return out;
+}
+function b32decode(s: string) {
+  const out: number[] = [];
+  let bits = 0, val = 0;
+  for (const ch of s.toUpperCase().replace(/[\s=-]/g, "")) {
+    const i = B32.indexOf(ch);
+    if (i < 0) throw new Error("bad base32");
+    val = ((val << 5) | i) & 0xffff;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((val >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+export function totpCode(secret: string, step: number) {
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(step));
+  const h = createHmac("sha1", b32decode(secret)).update(msg).digest();
+  const o = h[h.length - 1] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1_000_000).padStart(6, "0");
+}
+interface TotpState {
+  secret: string;
+  active: boolean;
+  created: string;
+  last_step?: number;
+  label?: string;
+}
+export function createTotp(dataDir: string) {
+  const PATH = join(dataDir, "totp.json");
+  const read = (): TotpState | null => {
+    try {
+      return JSON.parse(readFileSync(PATH, "utf8"));
+    } catch {
+      return null;
+    }
+  };
+  const write = (t: TotpState | null) => {
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    if (!t) return writeFileSync(PATH, "null\n", { mode: 0o600 });
+    const tmp = PATH + ".tmp";
+    writeFileSync(tmp, JSON.stringify(t, null, 2) + "\n", { mode: 0o600 });
+    renameSync(tmp, PATH);
+  };
+  const step = () => Math.floor(Date.now() / 30_000);
+  /** Returns the matching time step, or -1. */
+  const match = (t: TotpState, code: string) => {
+    const c = code.replace(/\s/g, "");
+    if (!/^\d{6}$/.test(c)) return -1;
+    const s = step();
+    for (const d of [0, -1, 1]) {
+      const want = Buffer.from(totpCode(t.secret, s + d)), got = Buffer.from(c);
+      if (timingSafeEqual(want, got)) return s + d;
+    }
+    return -1;
+  };
+  return {
+    required: TOTP_REQUIRED,
+    active: () => !!read()?.active,
+    status: () => {
+      const t = read();
+      return { configured: !!t?.active, pending_setup: !!t && !t.active, required_for_oauth: TOTP_REQUIRED, created: t?.created ?? null };
+    },
+    /** Start (or restart) setup: a new secret that becomes active after `activate` with a valid code. */
+    setup(label = "NoHeadless") {
+      const cur = read();
+      if (cur?.active) throw new Error("TOTP is already active; run `totp reset` first (needs shell access to the gateway)");
+      const secret = b32encode(randomBytes(20));
+      write({ secret, active: false, created: new Date().toISOString(), label });
+      const issuer = "NoHeadless";
+      const uri = `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(label)}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+      return { secret, otpauth_uri: uri, next: "add it to your authenticator app, then run: nohead gateway totp activate <6-digit code>" };
+    },
+    activate(code: string) {
+      const t = read();
+      if (!t) throw new Error("run `totp setup` first");
+      if (t.active) throw new Error("TOTP is already active");
+      const s = match(t, code);
+      if (s < 0) throw new Error("code doesn't match; check the device clock and try the current code");
+      write({ ...t, active: true, last_step: s });
+      return { activated: true };
+    },
+    reset() {
+      write(null);
+      return { reset: true, note: TOTP_REQUIRED ? "OAuth approvals are blocked until TOTP is set up again" : "OAuth approvals need only the admin key now" };
+    },
+    /** Verify a code for an active secret; each time step is accepted once. */
+    verify(code: string) {
+      const t = read();
+      if (!t?.active) return false;
+      const s = match(t, code);
+      if (s < 0 || (t.last_step !== undefined && s <= t.last_step)) return false;
+      write({ ...t, last_step: s });
+      return true;
+    },
+  };
 }
 
 export interface Instance {
@@ -117,6 +233,7 @@ const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : v == null || v 
 
 export function createOAuth(deps: OAuthDeps) {
   const PATH = join(deps.dataDir, "oauth.json");
+  const totp = createTotp(deps.dataDir);
   let store: Store = { clients: [], grants: [] };
   let mtime = 0;
   const load = () => {
@@ -367,8 +484,10 @@ export function createOAuth(deps: OAuthDeps) {
 ${error ? `<p class="err">${esc(error)}</p>` : ""}
 <form method="post" action="/oauth/authorize" autocomplete="off">
 <input type="hidden" name="req" value="${esc(id)}">
+${totp.required && !totp.active() ? `<p class="err">2단계 인증(TOTP)이 아직 설정되지 않아 승인할 수 없습니다. 게이트웨이 머신에서 <code>scripts/totp-setup.sh</code>를 실행하세요.</p>` : ""}
 <fieldset><legend>허용할 브라우저</legend>${rows || `<p class="err">연결된 브라우저가 없습니다. 브라우저를 켜고 새로고침하세요.</p>`}</fieldset>
 <label class="f">관리자 API 키<input type="password" name="admin_key" placeholder="nhk_…" required autofocus></label>
+${totp.active() ? `<label class="f">인증 앱 코드 (6자리)<input type="text" name="totp" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" autocomplete="one-time-code" placeholder="123456" required></label>` : ""}
 <div class="row"><button class="btn primary" name="action" value="approve">승인</button><button class="btn" name="action" value="deny" formnovalidate>거부</button></div>
 </form>
 <p class="meta">승인하면 이 클라이언트는 선택한 브라우저에서 자기 탭을 열고 읽고 조작할 수 있습니다. 관리 화면의 <b>OAuth</b> 탭에서 언제든 철회할 수 있습니다.</p>`,
@@ -402,18 +521,21 @@ ${error ? `<p class="err">${esc(error)}</p>` : ""}
     }
     const chosen = list(p.b);
     if (tooManyFailures(ip)) return renderConsent(res, id, client, pr.redirect_uri, "실패가 너무 많습니다. 10분 뒤에 다시 시도하세요.", chosen);
+    if (totp.required && !totp.active()) return renderConsent(res, id, client, pr.redirect_uri, "2단계 인증이 설정되지 않았습니다.", chosen);
     const admin = deps.findKey(str(p.admin_key).trim());
-    if (!admin?.admin) {
+    // check both factors before answering, and don't say which one failed
+    const secondOk = !admin?.admin ? false : totp.active() ? totp.verify(str(p.totp)) : true;
+    if (!admin?.admin || !secondOk) {
       noteFailure(ip);
       deps.access({ ip, oauth: "consent", client: client.client_name, status: 401 });
-      return renderConsent(res, id, client, pr.redirect_uri, "관리자 키가 올바르지 않습니다.", chosen);
+      return renderConsent(res, id, client, pr.redirect_uri, totp.active() ? "관리자 키 또는 인증 코드가 올바르지 않습니다." : "관리자 키가 올바르지 않습니다.", chosen);
     }
     const valid = new Set(deps.instances().map((i) => i.spec));
     const browsers = [...new Set(chosen)].filter((b) => valid.has(b));
     if (!browsers.length) return renderConsent(res, id, client, pr.redirect_uri, "허용할 브라우저를 하나 이상 고르세요.", chosen);
     const code = b64u(randomBytes(32));
     codes.set(sha(code), { exp: now() + CODE_TTL, client_id: client.client_id, redirect_uri: pr.redirect_uri, redirect_given: pr.redirect_given, code_challenge: pr.code_challenge, browsers, scope: pr.scope, resource: pr.resource });
-    deps.access({ ip, key: admin.name, oauth: "approve", client: client.client_name, browsers });
+    deps.access({ ip, key: admin.name, oauth: "approve", client: client.client_name, browsers, totp: totp.active() });
     redirectTo({ code });
   }
 
@@ -549,6 +671,7 @@ ${error ? `<p class="err">${esc(error)}</p>` : ""}
       load();
       const t = now();
       return {
+        totp: totp.status(),
         clients: store.clients.map(({ secret_hash, ...c }) => ({ ...c, confidential: !!secret_hash, grants: store.grants.filter((g) => g.client_id === c.client_id).length })),
         grants: store.grants.map((g) => ({ id: g.id, name: g.name, client_id: g.client_id, client_name: g.client_name, browsers: g.browsers, created: g.created, last_used: g.last_used, resource: g.resource, refresh_expires: new Date(g.refresh_exp * 1000).toISOString(), active_access_tokens: g.access.filter((a) => a.exp > t).length })),
       };

@@ -158,7 +158,7 @@ tr:last-child td{border-bottom:0}
     </section>
 
     <section data-view="oauth" class="hidden">
-      <div class="card"><h2>공개 주소</h2><p class="hint">Claude, ChatGPT 같은 호스팅 클라이언트에는 아래 주소 뒤에 <span class="mono">/mcp</span>를 붙여 커넥터로 추가합니다. 승인 화면에서 관리자 키를 입력하고 허용할 브라우저를 고릅니다.</p><div id="pubUrls"></div></div>
+      <div class="card"><h2>공개 주소</h2><p class="hint">Claude, ChatGPT 같은 호스팅 클라이언트에는 아래 주소 뒤에 <span class="mono">/mcp</span>를 붙여 커넥터로 추가합니다. 승인 화면에서 관리자 키를 입력하고 허용할 브라우저를 고릅니다.</p><div id="pubUrls"></div><div id="totpState" style="margin-top:12px"></div></div>
       <div class="card"><div class="row"><h2>승인된 접근 (grant)</h2><button class="btn sm right" id="oauthRefresh">새로고침</button></div><p class="hint">철회하면 해당 클라이언트의 토큰이 즉시 무효가 됩니다.</p><div class="tw"><table id="grantsTbl"></table></div></div>
       <div class="card"><h2>등록된 클라이언트</h2><p class="hint">동적 등록(RFC 7591)으로 만들어진 클라이언트입니다. 삭제하면 그 클라이언트의 승인도 모두 철회됩니다.</p><div class="tw"><table id="clientsTbl"></table></div></div>
     </section>
@@ -332,6 +332,8 @@ tr:last-child td{border-bottom:0}
   // ---------- oauth
   async function loadOAuth() {
     const o = await api("oauth");
+    const tf = o.totp || {};
+    $("#totpState").innerHTML = tf.configured ? `<span class="pill ok">2단계 인증 켜짐</span> <span class="muted">승인에 관리자 키 + 인증 앱 코드가 필요합니다.</span>` : `<span class="pill bad">2단계 인증 꺼짐</span> <span class="muted">${tf.required_for_oauth ? "설정 전에는 새 OAuth 승인이 차단됩니다." : "관리자 키만으로 승인됩니다."} 게이트웨이 머신에서 <span class="mono">scripts/totp-setup.sh</span>를 실행하세요.</span>`;
     $("#pubUrls").innerHTML = o.publicUrls.length ? o.publicUrls.map((u) => `<div class="mono" style="padding:3px 0">${esc(u)}/mcp</div>`).join("") : `<p class="muted">공개 주소가 설정되지 않았습니다 (<span class="mono">scripts/expose.sh</span>).</p>`;
     $("#grantsTbl").innerHTML = o.grants.length ? `<tr><th>이름</th><th>클라이언트</th><th>브라우저</th><th>승인</th><th>마지막 사용</th><th>갱신 만료</th><th></th></tr>` + o.grants.map((g) => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(g.client_name)}</td><td>${g.browsers.map((b) => `<span class="pill ${b.includes(":") ? "warn" : "gray"}">${esc(b)}</span>`).join(" ")}</td><td class="muted">${esc(fmtTime(g.created))}</td><td class="muted">${esc(rel(g.last_used))}</td><td class="muted">${esc(rel(g.refresh_expires))}</td><td><button class="btn sm danger" data-grant="${esc(g.id)}" data-n="${esc(g.name)}">철회</button></td></tr>`).join("") : `<tr><td class="empty">승인된 접근이 없습니다.</td></tr>`;
     $("#clientsTbl").innerHTML = o.clients.length ? `<tr><th>이름</th><th>client_id</th><th>redirect</th><th>승인 수</th><th>등록</th><th></th></tr>` + o.clients.map((c) => `<tr><td>${esc(c.client_name)}</td><td class="mono">${esc(c.client_id)}</td><td class="mono ellip" title="${esc(c.redirect_uris.join(" "))}">${esc(c.redirect_uris.join(" "))}</td><td>${esc(c.grants)}</td><td class="muted">${esc(fmtTime(c.created))}</td><td><button class="btn sm danger" data-client="${esc(c.client_id)}" data-n="${esc(c.client_name)}">삭제</button></td></tr>`).join("") : `<tr><td class="empty">등록된 클라이언트가 없습니다.</td></tr>`;

@@ -16,6 +16,7 @@ Servers:
   nohead gateway [--port 7333] [--link-port 7334]                 network gateway (API keys; see docs/GATEWAY.md)
        [--public-port 7335 --public-url https://a,https://b]     + public MCP/OAuth-only listener (for Funnel / Cloudflare Tunnel)
   nohead gateway oauth list | oauth revoke <grant> | oauth delete-client <client_id>
+  nohead gateway totp status | totp setup [label] | totp activate <code> | totp reset   second factor for OAuth approval
   nohead gateway keys add <name> [--browsers chrome,firefox] | keys list | keys revoke <name>
   nohead gateway link-token                                       print the token native hosts use to link
   nohead link set <tcp://host:7334> <link-token> | link off | link status   connect this machine's browsers to a gateway

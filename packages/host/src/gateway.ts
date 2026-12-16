@@ -16,7 +16,7 @@ import { VERSION, selectBrowser } from "@nohead/protocol";
 import { buildServer, type Backend } from "./mcp.js";
 import { NoHeadError } from "./client.js";
 import { ADMIN_HTML } from "./admin-ui.js";
-import { createOAuth, type Instance } from "./oauth.js";
+import { createOAuth, createTotp, type Instance } from "./oauth.js";
 
 const DATA = process.env.NOHEAD_DATA || join(homedir(), ".nohead", "gateway");
 const KEYS_PATH = join(DATA, "keys.json");
@@ -504,6 +504,13 @@ export function gatewayCommand(args: string[]) {
   const sub = args[0];
   if (sub === "keys") return console.log(JSON.stringify(keysCommand(args.slice(1)), null, 2));
   if (sub === "link-token") return console.log(linkToken());
+  if (sub === "totp") {
+    const t = createTotp(DATA);
+    const [cmd, arg] = args.slice(1);
+    const out = cmd === "setup" ? t.setup(arg) : cmd === "activate" && arg ? t.activate(arg) : cmd === "reset" ? t.reset() : !cmd || cmd === "status" ? t.status() : null;
+    if (!out) throw new Error("usage: nohead gateway totp status | setup [label] | activate <code> | reset");
+    return console.log(JSON.stringify(out, null, 2));
+  }
   if (sub === "oauth") {
     const o = createOAuth({ dataDir: DATA, findKey, access, instances: () => [] });
     const [cmd, id] = args.slice(1);

@@ -158,7 +158,7 @@ See [docs/GATEWAY.md](docs/GATEWAY.md).
 
 `scripts/expose.sh funnel on` (Tailscale Funnel) and/or `scripts/expose.sh cloudflare setup <hostname>` (Cloudflare Tunnel) publish a **separate, MCP-and-OAuth-only listener**. The admin UI and RPC stay on the tailnet.
 
-Hosted clients add `https://<host>/mcp` as a custom connector. They register themselves through OAuth 2.1: dynamic registration, then PKCE. You approve each client on the gateway's page with an admin key and choose which browser instances it may use. See [docs/GATEWAY.md](docs/GATEWAY.md#public-access-with-oauth-claude-chatgpt-).
+Hosted clients add `https://<host>/mcp` as a custom connector. They register themselves through OAuth 2.1: dynamic registration, then PKCE. You approve each client on the gateway's page with an **admin key plus a TOTP code** (`scripts/totp-setup.sh`), and choose which browser instances it may use. See [docs/GATEWAY.md](docs/GATEWAY.md#public-access-with-oauth-claude-chatgpt-).
 
 ## CLI
 
@@ -248,7 +248,7 @@ The file is reloaded automatically when it changes.
 
 * The native host only accepts the NoHeadless extension IDs (`allowed_origins` / `allowed_extensions`). Its socket lives in `~/.nohead/sock/` with mode `0600`.
 * HTTP MCP requires a bearer token and binds to `127.0.0.1` by default.
-* The public listener (Funnel / Cloudflare) serves only `/mcp` and OAuth. Each OAuth client must be approved with an admin key and is limited to the browser instances picked at approval.
+* The public listener (Funnel / Cloudflare) serves only `/mcp` and OAuth. Each OAuth client must be approved with an admin key plus a TOTP code and is limited to the browser instances picked at approval.
 * Agents get their own window per session. Your tabs are off-limits unless you grant them (popup) or enable `allowUserTabs`. A session can't touch another session's tabs.
 * Password and credit-card fields are masked in snapshots. `evaluate` is off by default. Every call is audited.
 * On Chrome, trusted input uses `chrome.debugger`, so Chrome shows its "is debugging this browser" bar on agent tabs.
