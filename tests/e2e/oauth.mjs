@@ -119,6 +119,15 @@ for (const id of SPECS) {
 const other = ["chrome", "chrome:main", "firefox"].find((x) => !SPECS.includes(x));
 const denied = await c1.callTool({ name: "browser_select", arguments: { browser: other } });
 ok(`browser_select ${other} (not granted) refused`, !!denied.isError);
+const info = async (c) => JSON.parse((await c.callTool({ name: "browsers_list", arguments: {} })).content[0].text);
+// clients like ChatGPT open a new MCP session per tool call: tabs and the chosen profile must carry over
+const s1 = (await info(c1)).session;
+await c1.callTool({ name: "browser_select", arguments: { browser: SPECS[SPECS.length - 1] } });
+const c2 = await mcp(tok.access_token);
+const i2 = await info(c2);
+ok("new MCP session shares the grant's browser session", i2.session === s1 && s1.endsWith("/mcp"), s1);
+ok("new MCP session keeps the selected profile", i2.selected === SPECS[SPECS.length - 1], i2.selected);
+await c2.close();
 await c1.close();
 
 // 6. refresh + revoke

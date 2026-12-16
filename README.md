@@ -83,6 +83,9 @@ nohead mcp --http --token "$(openssl rand -hex 24)" --host 100.x.y.z --port 7333
 
 Each HTTP MCP session gets its own browser session, with its own window and tabs.
 
+* **OAuth grants** share one persistent browser session per grant. Some hosted clients, such as ChatGPT, open a new MCP session for every tool call; without this, each call would lose the tabs the previous call opened.
+* **API-key clients** can pin a session in the same way with an `X-Nohead-Session: name` header or `?session=name`.
+
 ### Tools
 
 | Area | Tools |

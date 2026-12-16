@@ -177,11 +177,14 @@ function liveLinks(key?: ApiKey) {
   return links.filter((l) => l.alive && (!key?.browsers || key.browsers.includes(l.browser)) && (!key?.instances || key.instances.includes(specOf(l))));
 }
 
+/** Last browser chosen per persistent session, so a client that opens a new MCP session for every call keeps its choice. */
+const stickyBrowser = new Map<string, string>();
 /** Backend for MCP tools / RPC calls that routes through a browser link. */
 class RemoteBackend implements Backend {
   cid = randomUUID();
   usedLinks = new Set<Link>();
   constructor(public key: ApiKey, public session: string, public browser?: string, public persistent = false) {
+    if (!browser && persistent) this.browser = browser = stickyBrowser.get(session);
     if (browser && key.browsers && !key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${key.name}" may not use ${browser}`);
   }
   pick(): Link {
@@ -204,6 +207,7 @@ class RemoteBackend implements Backend {
   async select(browser: string) {
     if (this.key.browsers && !this.key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${this.key.name}" may not use ${browser}`);
     this.browser = browser;
+    if (this.persistent) stickyBrowser.set(this.session, browser);
   }
   close() {
     for (const l of this.usedLinks) l.closeChannel(this.cid);
@@ -388,7 +392,16 @@ export async function runGateway(args: string[]) {
           if (req.method !== "POST" || !isInitializeRequest(body)) return sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32000, message: "no valid MCP session" }, id: null });
           let backend: RemoteBackend;
           try {
-            backend = new RemoteBackend(key, `${key.name}/mcp-${randomBytes(3).toString("hex")}`, browser, false);
+            // Tab ownership follows the browser session. By default every MCP session gets its own, but some hosted
+            // clients (ChatGPT) open a new MCP session for each tool call, so their tabs would belong to the previous
+            // call. OAuth grants therefore share one persistent session per grant; API-key clients can opt in with
+            // X-Nohead-Session / ?session=. Persistent sessions keep their tabs (until the tab TTL) across disconnects.
+            const pinned = ((req.headers["x-nohead-session"] as string) || url.searchParams.get("session") || "").replace(/[^\w.:-]/g, "_").slice(0, 48);
+            backend = pinned
+              ? new RemoteBackend(key, `${key.name}/${pinned}`, browser, true)
+              : key.oauth
+                ? new RemoteBackend(key, `${key.name}/mcp`, browser, true)
+                : new RemoteBackend(key, `${key.name}/mcp-${randomBytes(3).toString("hex")}`, browser, false);
           } catch (e: any) {
             return sendJson(res, 403, { jsonrpc: "2.0", error: { code: -32000, message: String(e?.message ?? e), data: { code: e?.code } }, id: null });
           }
