@@ -11,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const BASE = (process.argv[2] || process.env.NOHEAD_PUBLIC_URL || "").replace(/\/+$/, "");
-const SPEC = process.argv[3] || "chrome";
+const SPECS = (process.argv[3] || "chrome").split(","); // e.g. "chrome,chrome:main"
 if (!BASE) throw new Error("usage: node tests/e2e/oauth.mjs <public base url> [browser spec]");
 const ADMIN = (process.env.NOHEAD_ADMIN_KEY || readFileSync(join(homedir(), ".nohead", "gateway-admin.key"), "utf8")).trim();
 const REDIRECT = "http://127.0.0.1:53682/callback";
@@ -37,7 +37,8 @@ const ok = (name, cond, extra = "") => {
   cond ? pass++ : fail++;
   console.log(`${cond ? "PASS" : "FAIL"}  ${name}${extra ? "  " + extra : ""}`);
 };
-const form = (o) => new URLSearchParams(o).toString();
+// object -> form body; a `b` array becomes repeated b= fields
+const form = (o) => new URLSearchParams(Object.entries(o).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]]))).toString();
 const FORM = { "content-type": "application/x-www-form-urlencoded" };
 
 // 1. discovery
@@ -65,19 +66,19 @@ const authUrl = `${asm.authorization_endpoint}?` + form({ response_type: "code",
 const consent = await (await fetch(authUrl)).text();
 const reqId = consent.match(/name="req" value="([^"]+)"/)?.[1];
 ok("consent page", !!reqId && consent.includes("oauth-e2e"));
-ok(`consent lists ${SPEC}`, consent.includes(`value="${SPEC}"`));
+ok(`consent lists ${SPECS}`, SPECS.every((x) => consent.includes(`value="${x}"`)));
 const noPkce = await fetch(authUrl.replace(/&code_challenge=[^&]+/, ""), { redirect: "manual" });
 ok("missing PKCE -> error redirect", noPkce.status === 302 && noPkce.headers.get("location").includes("error=invalid_request"));
-const wrong = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: "nhk_wrong", b: SPEC }), redirect: "manual" });
+const wrong = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: "nhk_wrong", b: SPECS }), redirect: "manual" });
 ok("wrong admin key refused", wrong.status === 200 && (await wrong.text()).includes("올바르지 않습니다") && !wrong.headers.get("location"));
 if (TOTP) {
   ok("consent asks for TOTP", consent.includes('name="totp"'));
-  const noCode = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: ADMIN, b: SPEC }), redirect: "manual" });
+  const noCode = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: ADMIN, b: SPECS }), redirect: "manual" });
   ok("admin key without TOTP refused", noCode.status === 200 && (await noCode.text()).includes("인증 코드가 올바르지 않습니다"));
-  const badCode = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: ADMIN, b: SPEC, totp: totp(5) }), redirect: "manual" });
+  const badCode = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: ADMIN, b: SPECS, totp: totp(5) }), redirect: "manual" });
   ok("wrong TOTP refused", badCode.status === 200 && !badCode.headers.get("location"));
 } else ok("consent without TOTP is blocked (TOTP required by default)", consent.includes("2단계 인증(TOTP)이 아직 설정되지 않아"));
-const appr = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: ADMIN, b: SPEC, ...(TOTP ? { totp: totp() } : {}) }), redirect: "manual" });
+const appr = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: reqId, action: "approve", admin_key: ADMIN, b: SPECS, ...(TOTP ? { totp: totp() } : {}) }), redirect: "manual" });
 const loc = new URL(appr.headers.get("location") || "http://x/");
 ok("approve -> redirect with code", appr.status === 302 && loc.origin + loc.pathname === REDIRECT && loc.searchParams.get("state") === state && loc.searchParams.get("iss") === BASE && !!loc.searchParams.get("code"));
 const code = loc.searchParams.get("code");
@@ -85,7 +86,7 @@ if (TOTP) {
   // the same TOTP code can't approve a second request
   const again = await (await fetch(authUrl)).text();
   const req2 = again.match(/name="req" value="([^"]+)"/)?.[1];
-  const reuse = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: req2, action: "approve", admin_key: ADMIN, b: SPEC, totp: totp() }), redirect: "manual" });
+  const reuse = await fetch(asm.authorization_endpoint, { method: "POST", headers: FORM, body: form({ req: req2, action: "approve", admin_key: ADMIN, b: SPECS, totp: totp() }), redirect: "manual" });
   ok("TOTP code can't be reused", reuse.status === 200 && !reuse.headers.get("location"));
 }
 
@@ -109,8 +110,15 @@ const tools = await c1.listTools();
 ok("MCP tools/list", tools.tools.some((t) => t.name === "snapshot"), `${tools.tools.length} tools`);
 const bl = await c1.callTool({ name: "browsers_list", arguments: {} });
 const text = bl.content?.[0]?.text || "";
-const shown = JSON.parse(text.match(/\[[\s\S]*\]/)?.[0] || "[]").map((b) => (b.label ? `${b.browser}:${b.label}` : b.browser));
-ok("browsers_list limited to the granted instance", shown.length > 0 && shown.every((s) => s === SPEC), JSON.stringify(shown));
+const shown = JSON.parse(text.match(/\[[\s\S]*\]/)?.[0] || "[]").map((b) => b.id);
+ok("browsers_list shows exactly the granted profiles", JSON.stringify([...shown].sort()) === JSON.stringify([...SPECS].sort()), JSON.stringify(shown));
+for (const id of SPECS) {
+  const r = await c1.callTool({ name: "browser_select", arguments: { browser: id } });
+  ok(`browser_select ${id}`, !r.isError);
+}
+const other = ["chrome", "chrome:main", "firefox"].find((x) => !SPECS.includes(x));
+const denied = await c1.callTool({ name: "browser_select", arguments: { browser: other } });
+ok(`browser_select ${other} (not granted) refused`, !!denied.isError);
 await c1.close();
 
 // 6. refresh + revoke

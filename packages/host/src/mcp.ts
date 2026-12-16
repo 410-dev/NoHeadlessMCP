@@ -70,14 +70,29 @@ export function buildServer(nh: Backend) {
     });
   const call = (m: string, a: any) => nh.call(m, a);
 
-  tool("browsers_list", "List browsers connected through the NoHeadless extension.", {}, async () => {
-    const list = await nh.listBrowsers();
-    return json({ selected: nh.browser ?? list[0]?.browser ?? null, session: nh.session, browsers: list.map((b) => ({ browser: b.browser, pid: b.pid, version: b.version, userAgent: b.extension?.userAgent })) });
-  });
-  tool("browser_select", "Select which connected browser (chrome|firefox) subsequent calls use.", { browser: z.enum(["chrome", "firefox"]) }, async (a) => {
-    await nh.select(a.browser);
-    return json({ selected: a.browser });
-  });
+  tool(
+    "browsers_list",
+    "List the browsers/profiles you may use. Each has an `id` to pass to browser_select: \"chrome\" / \"firefox\" is the unlabeled instance, \"chrome:<label>\" a labeled profile (e.g. the user's logged-in main profile).",
+    {},
+    async () => {
+      const list = await nh.listBrowsers();
+      const browsers = list.map((b) => ({ id: b.label ? `${b.browser}:${b.label}` : b.browser, browser: b.browser, label: b.label ?? null, pid: b.pid, version: b.version, userAgent: b.extension?.userAgent }));
+      const def = browsers.find((b) => !b.label) ?? browsers[0];
+      return json({ selected: nh.browser ?? def?.id ?? null, session: nh.session, browsers });
+    },
+  );
+  tool(
+    "browser_select",
+    "Select which browser/profile subsequent calls use, by its id from browsers_list (\"chrome\", \"firefox\", \"chrome:main\", …). Tabs belong to the browser they were opened in.",
+    { browser: z.string().regex(/^(chrome|firefox)(:[\w.-]{1,40})?$/, "chrome, firefox, or browser:label") },
+    async (a) => {
+      const list = await nh.listBrowsers();
+      const ids = list.map((b) => (b.label ? `${b.browser}:${b.label}` : b.browser));
+      if (!ids.includes(a.browser)) throw new Error(`"${a.browser}" is not available (available: ${ids.join(", ") || "none"})`);
+      await nh.select(a.browser);
+      return json({ selected: a.browser });
+    },
+  );
   tool("tabs_list", "List tabs this session may use (its own tabs, orphaned agent tabs, and user-granted tabs).", { all: z.boolean().optional().describe("Include all user tabs when policy allows") }, async (a) => json(await call("tabs.list", a)));
   tool(
     "tab_open",

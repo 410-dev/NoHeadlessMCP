@@ -111,6 +111,7 @@ nohead label main --host-pid 4649              # label the instance served by th
   * the `X-Nohead-Browser` header
   * `?browser=chrome:main` on `/mcp`
   * `NoHead(browser="chrome:main")`
+* Agents can switch at runtime: `browsers_list` returns an `id` for each instance (`chrome`, `chrome:main`, `firefox`), and `browser_select {browser: "chrome:main"}` switches to it. OAuth clients only see and select the instances granted at approval.
 * A bare `chrome` only ever selects an **unlabeled** instance. It never falls back to a labeled one, so tests and generic agents can't wander into your main profile.
 * Labels are stored per profile and survive restarts.
 
