@@ -1,6 +1,74 @@
 // Local fixture server for E2E tests. Serves two origins (127.0.0.1 and localhost) on the same port.
 import http from "node:http";
 import { deflateSync, crc32 } from "node:zlib";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { join, dirname, extname, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+
+const STREAMS = join(dirname(fileURLToPath(import.meta.url)), "../.out/streams");
+export const STREAM_KEY = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+
+/** Generates small real HLS/DASH streams with ffmpeg (cached in tests/.out/streams). Returns false without ffmpeg. */
+export function makeStreams() {
+  if (existsSync(join(STREAMS, ".done"))) return true;
+  try {
+    execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+  } catch {
+    return false;
+  }
+  rmSync(STREAMS, { recursive: true, force: true });
+  const ff = (cwd, args) => execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], { cwd, stdio: ["ignore", "ignore", "inherit"] });
+  const src = (size) => ["-f", "lavfi", "-i", `testsrc=size=${size}:rate=25`, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "4"];
+  const enc = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k"];
+  // 1) TS variants, the high one AES-128 encrypted (IV derived from the sequence number), master playlist
+  const ts = join(STREAMS, "hls-ts");
+  mkdirSync(ts, { recursive: true });
+  writeFileSync(join(ts, "key.bin"), STREAM_KEY);
+  writeFileSync(join(ts, "keyinfo"), `key.bin\n${join(ts, "key.bin")}\n`);
+  ff(ts, [...src("320x180"), ...enc, "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_key_info_file", "keyinfo", "-hls_segment_filename", "hi_%03d.ts", "hi.m3u8"]);
+  ff(ts, [...src("160x90"), ...enc, "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_filename", "lo_%03d.ts", "lo.m3u8"]);
+  writeFileSync(join(ts, "master.m3u8"), "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=160x90,CODECS=\"avc1.42c00c,mp4a.40.2\"\nlo.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=320x180,CODECS=\"avc1.42c00d,mp4a.40.2\"\nhi.m3u8\n");
+  // 2) fMP4 video + separate audio rendition
+  const fm = join(STREAMS, "hls-fmp4");
+  mkdirSync(fm, { recursive: true });
+  ff(fm, [...src("320x180"), ...enc, "-an", "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "v_init.mp4", "-hls_segment_filename", "v_%03d.m4s", "v.m3u8"]);
+  ff(fm, [...src("320x180"), ...enc, "-vn", "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "a_init.mp4", "-hls_segment_filename", "a_%03d.m4s", "a.m3u8"]);
+  writeFileSync(join(fm, "master.m3u8"), "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180,CODECS=\"avc1.42c00d,mp4a.40.2\",AUDIO=\"aud\"\nv.m3u8\n");
+  // 3) single-file TS with EXT-X-BYTERANGE
+  const br = join(STREAMS, "hls-byterange");
+  mkdirSync(br, { recursive: true });
+  ff(br, [...src("320x180"), ...enc, "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_flags", "single_file", "media.m3u8"]);
+  // 4) DASH: two video representations + audio, SegmentTemplate with SegmentTimeline
+  const da = join(STREAMS, "dash");
+  mkdirSync(da, { recursive: true });
+  ff(da, [...src("320x180"), "-map", "0:v", "-map", "0:v", "-map", "1:a", ...enc, "-s:v:0", "320x180", "-b:v:0", "500k", "-s:v:1", "160x90", "-b:v:1", "150k", "-f", "dash", "-seg_duration", "1", "-use_template", "1", "-use_timeline", "1", "-init_seg_name", "init-$RepresentationID$.m4s", "-media_seg_name", "chunk-$RepresentationID$-$Number%05d$.m4s", "-adaptation_sets", "id=0,streams=v id=1,streams=a", "manifest.mpd"]);
+  writeFileSync(join(STREAMS, ".done"), "");
+  return true;
+}
+const STREAM_MIME = { ".m3u8": "application/vnd.apple.mpegurl", ".mpd": "application/dash+xml", ".ts": "video/mp2t", ".m4s": "video/iso.segment", ".mp4": "video/mp4", ".bin": "application/octet-stream" };
+
+const CANVAS = (port) => `<!doctype html><html><head><meta charset="utf-8"><title>Fixture Canvas</title>
+<style>html,body{margin:0;height:100%;overflow:hidden}canvas{position:fixed;left:0;top:0;width:100vw;height:100vh;display:block}#log{position:fixed;right:8px;top:8px;width:340px;font:12px monospace;background:#fffd;white-space:pre}iframe{position:fixed;left:20px;bottom:20px;width:300px;height:150px;border:2px solid #333}</style></head><body>
+<canvas id="c"></canvas><div id="log">ready</div>
+<iframe id="xf" src="http://localhost:${port}/canvas-frame.html"></iframe>
+<script>
+const c = document.getElementById("c"), log = document.getElementById("log");
+window.events = [];
+const rec = (s) => { window.events.push(s); log.textContent = window.events.slice(-12).join("\\n"); };
+const ctx = c.getContext("2d");
+function draw(){ c.width = innerWidth; c.height = innerHeight; ctx.fillStyle = "#246"; ctx.fillRect(0,0,c.width,c.height); }
+draw(); addEventListener("resize", draw);
+for (const t of ["pointerdown","pointerup","click","dblclick","contextmenu"]) c.addEventListener(t, (e) => { if (t === "contextmenu") e.preventDefault(); rec(t+" "+Math.round(e.clientX)+","+Math.round(e.clientY)+" b"+e.button+" trusted:"+e.isTrusted); });
+let moves = 0; c.addEventListener("pointermove", (e) => { if (e.buttons) { moves++; rec("dragmove "+Math.round(e.clientX)+","+Math.round(e.clientY)+" buttons"+e.buttons+" n"+moves); } });
+c.addEventListener("wheel", (e) => { e.preventDefault(); rec("wheel "+Math.round(e.clientX)+","+Math.round(e.clientY)+" dy"+Math.round(e.deltaY)+" trusted:"+e.isTrusted); }, { passive: false });
+addEventListener("message", (e) => { if (e.data && e.data.frame) rec("frame " + e.data.frame); });
+fetch("/api/data.json?from=canvas").then(r=>r.json()).then(d=>rec("api "+d.hello));
+fetch("/api/echo", { method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify({ q: "matterport" }) }).then(r=>r.text()).then(t=>rec("echo "+t));
+</script></body></html>`;
+const CANVAS_FRAME = `<!doctype html><html><body style="margin:0;background:#c84"><canvas id="f" style="width:100%;height:150px;display:block"></canvas>
+<script>document.getElementById("f").addEventListener("click",(e)=>parent.postMessage({frame:"click "+Math.round(e.clientX)+","+Math.round(e.clientY)+" trusted:"+e.isTrusted},"*"));
+fetch("/api/frame.json").then(r=>r.text());</script></body></html>`;
 
 function png(w, h, rgb = [120, 80, 200]) {
   const row = Buffer.alloc(1 + w * 3);
@@ -87,6 +155,34 @@ export function start(port = 0) {
     };
     if (p === "/" || p === "/basic.html") return send(200, "text/html; charset=utf-8", BASIC);
     if (p === "/page2.html") return send(200, "text/html; charset=utf-8", PAGE2);
+    if (p === "/canvas.html") return send(200, "text/html; charset=utf-8", CANVAS(server.address().port));
+    if (p === "/canvas-frame.html") return send(200, "text/html; charset=utf-8", CANVAS_FRAME);
+    if (p === "/api/data.json") return send(200, "application/json", JSON.stringify({ hello: "world", items: [1, 2, 3], from: url.searchParams.get("from") }));
+    if (p === "/api/frame.json") return send(200, "application/json", JSON.stringify({ frame: true }), { "access-control-allow-origin": "*" });
+    if (p === "/api/echo" && req.method === "POST") {
+      let b = "";
+      req.on("data", (d) => (b += d));
+      req.on("end", () => send(200, "application/json", JSON.stringify({ echoed: JSON.parse(b || "null") })));
+      return;
+    }
+    if (p.startsWith("/streams/")) {
+      const rel = normalize(decodeURIComponent(p.slice(9)));
+      if (rel.startsWith("..")) return send(400, "text/plain", "bad path");
+      // the AES key needs the fixture's auth cookie: proves keys go through the browser session
+      if (rel.endsWith("key.bin") && !(req.headers.cookie || "").includes("auth=letmein")) return send(403, "text/plain", "forbidden");
+      const f = join(STREAMS, rel);
+      if (!existsSync(f)) return send(404, "text/plain", "not found");
+      const data = readFileSync(f);
+      const type = STREAM_MIME[extname(f)] ?? "application/octet-stream";
+      const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || "");
+      if (m) {
+        const start = Number(m[1]), end = m[2] ? Math.min(Number(m[2]), data.length - 1) : data.length - 1;
+        const part = data.subarray(start, end + 1);
+        res.writeHead(206, { "content-type": type, "content-length": part.length, "content-range": `bytes ${start}-${end}/${data.length}`, "accept-ranges": "bytes", "cache-control": "no-store" });
+        return res.end(req.method === "HEAD" ? undefined : part);
+      }
+      return send(200, type, data, { "accept-ranges": "bytes" });
+    }
     if (p === "/media.html") return send(200, "text/html; charset=utf-8", media(server.address().port));
     if (p.startsWith("/img/")) {
       const name = p.slice(5);

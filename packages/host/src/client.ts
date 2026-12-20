@@ -2,7 +2,8 @@
 import net from "node:net";
 import { readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { SOCK_DIR } from "./config.js";
+import { SOCK_DIR, loadPolicy } from "./config.js";
+import { autoLaunchEnabled, launchProfile, listLaunchable, profileFor } from "./profiles.js";
 import { selectBrowser } from "@nohead/protocol";
 
 export class NoHeadError extends Error {
@@ -135,6 +136,7 @@ export interface NoHeadOptions {
   session?: string; // named session (persistent across reconnects)
   persistent?: boolean; // keep tabs owned after disconnect (default true for named sessions)
   waitMs?: number; // how long to wait for a browser to appear
+  autoLaunch?: boolean; // open a window in a known but disconnected profile (default: policy autoLaunchProfiles)
   hostPid?: number; // pick a specific native host (local mode)
   url?: string; // remote gateway, e.g. http://m1max.tailnet.ts.net:7333 (env NOHEAD_URL)
   apiKey?: string; // gateway API key (env NOHEAD_API_KEY)
@@ -169,10 +171,19 @@ export class NoHead {
 
   async connect(): Promise<HostConnection> {
     if (this.conn && !this.conn.closed) return this.conn;
-    const deadline = Date.now() + (this.opts.waitMs ?? 10000);
+    let deadline = Date.now() + (this.opts.waitMs ?? 10000);
+    let launched: string | null = null;
     for (;;) {
       const list = await discover();
       const pick = this.opts.hostPid ? list.find((b) => b.pid === this.opts.hostPid) : selectBrowser(list, this.browser);
+      if (!pick && !launched && !this.opts.hostPid && this.opts.autoLaunch !== false && autoLaunchEnabled(loadPolicy()) && profileFor(this.browser)) {
+        // the profile is known but not connected (e.g. its last window was closed): open a window in it
+        const r = launchProfile(this.browser);
+        if (r.launched) {
+          launched = r.profile!.id;
+          deadline = Math.max(deadline, Date.now() + 30000);
+        }
+      }
       if (pick) {
         const c = await new HostConnection(pick.path).connect();
         c.hello = await c.call("host.hello");
@@ -183,7 +194,7 @@ export class NoHead {
       }
       if (Date.now() > deadline) {
         const avail = list.map((b) => (b.label ? `${b.browser}:${b.label}` : b.browser)).join(", ") || "none";
-        throw new NoHeadError("no_browser", `no connected browser${this.browser ? ` for "${this.browser}"` : ""} (available: ${avail}). Is the NoHeadless extension installed and the native host registered (nohead install)?`);
+        throw new NoHeadError("no_browser", `no connected browser${this.browser ? ` for "${this.browser}"` : ""} (available: ${avail})${launched ? `; opened a window in profile ${launched}, but its extension did not connect in time` : ". Is the NoHeadless extension installed and the native host registered (nohead install)?"}`);
       }
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -219,6 +230,11 @@ export class NoHead {
     return discover();
   }
 
+  async listProfiles() {
+    if (this.remote) return (await this.remoteFetch("/v1/browsers")).profiles ?? [];
+    return listLaunchable().map((p) => ({ id: p.id, browser: p.browser, label: p.label, profileName: p.profileName }));
+  }
+
   async select(browser: string) {
     this.browser = browser;
     this.close();
@@ -233,6 +249,11 @@ export class NoHead {
   content(opts: any = {}) { return this.call("page.content", opts); }
   html(opts: any = {}) { return this.call("page.html", opts); }
   click(ref: string, opts: any = {}) { return this.call("page.click", { ref, ...opts }); }
+  clickAt(x: number, y: number, opts: any = {}) { return this.call("page.click", { x, y, ...opts }); }
+  drag(x: number, y: number, to_x: number, to_y: number, opts: any = {}) { return this.call("page.drag", { x, y, to_x, to_y, ...opts }); }
+  wheel(x: number, y: number, dy = 100, opts: any = {}) { return this.call("page.scroll", { x, y, dy, ...opts }); }
+  captureNetwork(enable = true, opts: any = {}) { return this.call("page.networkCapture", { enable, ...opts }); }
+  responseBody(opts: { request_id?: string; url_regex?: string; type?: string; mime?: string }) { return this.call("page.networkBody", opts); }
   type(ref: string, text: string, opts: any = {}) { return this.call("page.type", { ref, text, ...opts }); }
   press(key: string, opts: any = {}) { return this.call("page.press", { key, ...opts }); }
   screenshot(opts: any = {}) { return this.call("page.screenshot", opts); }

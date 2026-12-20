@@ -21,6 +21,10 @@ export interface Policy {
   closeTabsOnSessionEnd: boolean;
   audit: boolean;
   tabGroups: boolean;
+  /** open a window in a recorded browser profile when a request names an instance that isn't connected */
+  autoLaunchProfiles: boolean;
+  /** manual profile map for auto-launch, e.g. {"chrome": "Profile 3", "chrome:main": "Default"} (see chrome://version) */
+  profileDirs: Record<string, string>;
   tabTtl: { enabled: boolean; idleMinutes: number; orphanedMinutes: number; maxLifetimeMinutes: number; maxTabsPerSession: number };
 }
 
@@ -37,6 +41,8 @@ export const DEFAULT_POLICY: Policy = {
   closeTabsOnSessionEnd: false,
   audit: true,
   tabGroups: false,
+  autoLaunchProfiles: true,
+  profileDirs: {},
   tabTtl: { enabled: true, idleMinutes: 30, orphanedMinutes: 5, maxLifetimeMinutes: 0, maxTabsPerSession: 30 },
 };
 
@@ -121,13 +127,25 @@ export function updatePolicy(patch: any): Policy {
       out[k] = patch[k].map((x: string) => x.trim()).filter(Boolean);
     }
   };
-  for (const k of ["allowUserTabs", "allowEvaluate", "closeTabsOnSessionEnd", "audit", "tabGroups"]) bool(k);
+  for (const k of ["allowUserTabs", "allowEvaluate", "closeTabsOnSessionEnd", "audit", "tabGroups", "autoLaunchProfiles"]) bool(k);
   for (const k of ["allowedDomains", "blockedDomains", "blockedExtensions"]) strs(k);
   for (const k of ["maxDownloadBytes", "fetchMaxBytes"]) num(out, patch, k);
   num(out, patch, "maxConcurrentDownloads", 1);
   if (patch.downloadDir !== undefined) {
     if (typeof patch.downloadDir !== "string" || !patch.downloadDir.trim()) throw new Error("downloadDir must be a path");
     out.downloadDir = patch.downloadDir.trim();
+  }
+  if (patch.profileDirs !== undefined) {
+    const pd = patch.profileDirs;
+    if (!pd || typeof pd !== "object" || Array.isArray(pd)) throw new Error("profileDirs must be an object");
+    const next: Record<string, string> = { ...(cur.profileDirs || {}) };
+    for (const [k, v] of Object.entries(pd)) {
+      if (!/^chrome(:[\w.-]{1,32})?$/.test(k)) throw new Error(`profileDirs key ${k}: chrome or chrome:<label>`);
+      if (v === null || v === "") delete next[k];
+      else if (typeof v !== "string" || !/^[\w .-]{1,64}$/.test(v)) throw new Error(`profileDirs.${k} must be a profile directory name like "Profile 3"`);
+      else next[k] = v;
+    }
+    out.profileDirs = next;
   }
   if (patch.tabTtl !== undefined) {
     const t = { ...cur.tabTtl };

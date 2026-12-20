@@ -177,6 +177,28 @@ function liveLinks(key?: ApiKey) {
   return links.filter((l) => l.alive && (!key?.browsers || key.browsers.includes(l.browser)) && (!key?.instances || key.instances.includes(specOf(l))));
 }
 
+/** Ask any linked native host to open a window in the profile recorded for `spec`, then wait for its link. */
+const launching = new Map<string, Promise<boolean>>();
+async function launchVia(spec: string): Promise<boolean> {
+  const launcher = liveLinks().find((l) => l.browser === "chrome") ?? liveLinks()[0];
+  if (!launcher) return false;
+  const cid = `launch-${randomUUID()}`;
+  try {
+    await launcher.rpc(cid, "gateway/launch", "gateway", true, "host.launchProfile", { browser: spec }, true);
+  } catch (e: any) {
+    console.error(`launch ${spec}: ${e?.message ?? e}`);
+    return false;
+  } finally {
+    launcher.closeChannel(cid);
+  }
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (liveLinks().some((l) => specOf(l) === spec)) return true;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
 /** Last browser chosen per persistent session, so a client that opens a new MCP session for every call keeps its choice. */
 const stickyBrowser = new Map<string, string>();
 /** Backend for MCP tools / RPC calls that routes through a browser link. */
@@ -187,6 +209,25 @@ class RemoteBackend implements Backend {
     if (!browser && persistent) this.browser = browser = stickyBrowser.get(session);
     if (browser && key.browsers && !key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${key.name}" may not use ${browser}`);
   }
+  /** pick the link for this.browser; if that profile is known but not connected, have a linked host open it */
+  async pickOrLaunch(): Promise<Link> {
+    try {
+      return this.pick();
+    } catch (e: any) {
+      const spec = this.browser ?? this.key.instances?.[0] ?? "chrome";
+      if (e?.code !== "no_browser" || !/^chrome(:[\w.-]+)?$/.test(spec)) throw e;
+      if (this.key.instances && !this.key.instances.includes(spec)) throw e;
+      if (this.key.browsers && !this.key.browsers.includes("chrome")) throw e;
+      let p = launching.get(spec);
+      if (!p) {
+        p = launchVia(spec).finally(() => setTimeout(() => launching.delete(spec), 5000));
+        launching.set(spec, p);
+      }
+      const r = await p;
+      if (!r) throw e;
+      return this.pick();
+    }
+  }
   pick(): Link {
     const ls = liveLinks(this.key);
     // keys limited to specific instances (OAuth) fall back to their first allowed instance when none is named
@@ -196,13 +237,27 @@ class RemoteBackend implements Backend {
   }
   async call(method: string, params: any = {}) {
     if (method === "session.set" || method === "dev.reload" || method === "host.setPolicy" || method.startsWith("admin.")) throw new NoHeadError("policy_denied", `${method} is not available through the gateway`);
-    const l = this.pick();
+    const l = await this.pickOrLaunch();
     this.usedLinks.add(l);
     if (method === "host.hello") return { ...(await l.rpc(this.cid, this.session, this.key.name, this.persistent, method, params)), session: this.session, gateway: true };
     return l.rpc(this.cid, this.session, this.key.name, this.persistent, method, params);
   }
   async listBrowsers() {
     return liveLinks(this.key).map((l) => ({ browser: l.browser, label: l.label, hostname: l.hostname, pid: l.info.pid, version: l.info.version, extension: l.info.extension }));
+  }
+  /** profiles recorded on the browser machine that may be opened on demand (filtered by this key) */
+  async listProfiles() {
+    const l = liveLinks().find((x) => x.browser === "chrome");
+    if (!l) return [];
+    const cid = `profiles-${randomUUID()}`;
+    try {
+      const r = await l.rpc(cid, "gateway/profiles", "gateway", true, "host.profiles", {}, true);
+      return (r.profiles ?? []).filter((p: any) => (!this.key.browsers || this.key.browsers.includes(p.browser)) && (!this.key.instances || this.key.instances.includes(p.id))).map((p: any) => ({ id: p.id, browser: p.browser, label: p.label, profileName: p.profileName }));
+    } catch {
+      return [];
+    } finally {
+      l.closeChannel(cid);
+    }
   }
   async select(browser: string) {
     if (this.key.browsers && !this.key.browsers.includes(browser.split(":")[0])) throw new NoHeadError("policy_denied", `key "${this.key.name}" may not use ${browser}`);
@@ -363,7 +418,8 @@ export async function runGateway(args: string[]) {
       }
 
       if (url.pathname === "/v1/browsers" && req.method === "GET") {
-        return sendJson(res, 200, { browsers: await new RemoteBackend(key, "x").listBrowsers() });
+        const be = new RemoteBackend(key, "x");
+        return sendJson(res, 200, { browsers: await be.listBrowsers(), profiles: await be.listProfiles() });
       }
 
       if (url.pathname === "/v1/rpc" && req.method === "POST") {

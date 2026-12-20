@@ -168,6 +168,7 @@ try {
 
 api.tabs.onRemoved.addListener((tabId: number) => {
   owners.delete(tabId);
+  captures.delete(tabId);
   userGranted.delete(tabId);
   netLog.delete(tabId);
   saveState();
@@ -179,7 +180,145 @@ api.windows?.onRemoved?.addListener((wid: number) => {
   for (const [s, w] of agentWindows) if (w === wid) agentWindows.delete(s);
   groupByWindow.delete(wid);
 });
-api.debugger?.onDetach?.addListener((src: any) => attached.delete(src.tabId));
+api.debugger?.onDetach?.addListener((src: any) => {
+  attached.delete(src.tabId);
+  const c = captures.get(src.tabId);
+  if (c) c.detached = true;
+});
+
+// ---------------------------------------------------------------- network body capture (Chrome, CDP Network domain)
+type CapEntry = { request_id: string; session_id?: string; url: string; method: string; type?: string; status?: number; mime?: string; bytes?: number; finished?: boolean; failed?: string; ts: number; post_data?: string; has_post_data?: boolean; request_headers?: any; response_headers?: any; from_cache?: boolean };
+type Capture = { started: number; filter?: RegExp; entries: Map<string, CapEntry>; max: number; detached?: boolean; headers: boolean; children: Set<string> };
+const captures = new Map<number, Capture>();
+const capKey = (sessionId: string | undefined, requestId: string) => (sessionId ? `${sessionId}:${requestId}` : requestId);
+api.debugger?.onEvent?.addListener((src: any, method: string, params: any) => {
+  const c = captures.get(src.tabId);
+  if (!c) return;
+  const sid: string | undefined = src.sessionId;
+  if (method === "Target.attachedToTarget") {
+    // out-of-process iframes / workers: enable Network there too (flattened sessions)
+    const child = params.sessionId;
+    c.children.add(child);
+    const t = { tabId: src.tabId, sessionId: child };
+    api.debugger.sendCommand(t, "Network.enable", { maxTotalBufferSize: 200e6, maxResourceBufferSize: 50e6 }).catch(() => {});
+    api.debugger.sendCommand(t, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
+    api.debugger.sendCommand(t, "Runtime.runIfWaitingForDebugger").catch(() => {});
+    return;
+  }
+  if (method === "Target.detachedFromTarget") {
+    c.children.delete(params.sessionId);
+    return;
+  }
+  if (!method.startsWith("Network.")) return;
+  const key = capKey(sid, params.requestId);
+  let e = c.entries.get(key);
+  switch (method) {
+    case "Network.requestWillBeSent": {
+      const url: string = params.request?.url ?? "";
+      if (c.filter && !c.filter.test(url)) return;
+      if (/^data:/.test(url)) return;
+      // redirects reuse the requestId: keep the final hop
+      e = { request_id: params.requestId, session_id: sid, url, method: params.request?.method, type: params.type, ts: Date.now(), has_post_data: !!params.request?.hasPostData, post_data: params.request?.postData?.slice(0, 20000), ...(c.headers ? { request_headers: params.request?.headers } : {}) };
+      c.entries.delete(key);
+      c.entries.set(key, e);
+      if (c.entries.size > c.max) c.entries.delete(c.entries.keys().next().value!);
+      return;
+    }
+    case "Network.responseReceived":
+      if (!e) return;
+      e.status = params.response?.status;
+      e.mime = params.response?.mimeType;
+      e.type = params.type ?? e.type;
+      e.from_cache = !!params.response?.fromDiskCache || !!params.response?.fromServiceWorker || undefined;
+      if (c.headers) e.response_headers = params.response?.headers;
+      return;
+    case "Network.loadingFinished":
+      if (!e) return;
+      e.finished = true;
+      e.bytes = params.encodedDataLength;
+      return;
+    case "Network.loadingFailed":
+      if (!e) return;
+      e.failed = params.errorText || "failed";
+      return;
+  }
+});
+async function captureStart(tabId: number, p: any) {
+  if (IS_FIREFOX || !api.debugger) throw new RpcError(ErrorCodes.UNSUPPORTED, "network body capture needs Chrome (CDP); Firefox only has network_log metadata");
+  if (!(await dbgAttach(tabId))) throw new RpcError(ErrorCodes.UNSUPPORTED, "could not attach the debugger to this tab (another DevTools client may be attached)");
+  let filter: RegExp | undefined;
+  try {
+    filter = p.url_regex ? new RegExp(p.url_regex, "i") : undefined;
+  } catch (e: any) {
+    throw new RpcError(ErrorCodes.BAD_PARAMS, `bad url_regex: ${e.message}`);
+  }
+  const prev = captures.get(tabId);
+  const c: Capture = { started: Date.now(), filter, entries: p.clear === false && prev ? prev.entries : new Map(), max: Math.max(100, Math.min(20000, p.max_entries ?? 2000)), headers: !!p.headers, children: prev?.children ?? new Set() };
+  captures.set(tabId, c);
+  await cdp(tabId, "Network.enable", { maxTotalBufferSize: 200e6, maxResourceBufferSize: 50e6 });
+  await cdp(tabId, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
+  return captureStatus(tabId);
+}
+async function captureStop(tabId: number) {
+  const c = captures.get(tabId);
+  captures.delete(tabId);
+  if (c && attached.has(tabId)) {
+    await cdp(tabId, "Network.disable").catch(() => {});
+    for (const child of c.children) await api.debugger.sendCommand({ tabId, sessionId: child }, "Network.disable").catch(() => {});
+  }
+  return { tab: tabId, capturing: false, captured: c?.entries.size ?? 0 };
+}
+function captureStatus(tabId: number) {
+  const c = captures.get(tabId);
+  if (!c) return { tab: tabId, capturing: false };
+  return { tab: tabId, capturing: !c.detached, since: new Date(c.started).toISOString(), captured: c.entries.size, url_regex: c.filter?.source ?? null, ...(c.detached ? { note: "the debugger was detached (e.g. the user closed the infobar); start the capture again" } : {}) };
+}
+function capList(tabId: number, p: any) {
+  const c = captures.get(tabId)!;
+  let entries = [...c.entries.values()];
+  if (p.url_regex) {
+    const re = new RegExp(p.url_regex, "i");
+    entries = entries.filter((e) => re.test(e.url));
+  }
+  if (p.type) entries = entries.filter((e) => (e.type || "").toLowerCase() === String(p.type).toLowerCase());
+  if (p.mime) entries = entries.filter((e) => (e.mime || "").includes(p.mime));
+  return entries;
+}
+async function captureBody(tabId: number, p: any) {
+  const c = captures.get(tabId);
+  if (!c) throw new RpcError(ErrorCodes.BAD_PARAMS, "network capture is off for this tab: call network_capture {enable:true} first, then load/reload the page");
+  let e: CapEntry | undefined;
+  if (p.request_id) e = [...c.entries.values()].find((x) => x.request_id === p.request_id);
+  else {
+    const list = capList(tabId, p).filter((x) => x.finished && !x.failed);
+    e = list[list.length - 1];
+  }
+  if (!e) throw new RpcError(ErrorCodes.NOT_FOUND, p.request_id ? `request ${p.request_id} was not captured` : "no finished request matches");
+  if (e.failed) throw new RpcError(ErrorCodes.NOT_FOUND, `request failed: ${e.failed}`, { entry: e });
+  if (!e.finished) throw new RpcError(ErrorCodes.NOT_FOUND, "the response has not finished loading yet", { entry: e });
+  let r: any;
+  try {
+    r = await api.debugger.sendCommand(e.session_id ? { tabId, sessionId: e.session_id } : { tabId }, "Network.getResponseBody", { requestId: e.request_id });
+  } catch (err: any) {
+    throw new RpcError(ErrorCodes.NOT_FOUND, `body unavailable: ${err?.message ?? err} (evicted from Chrome's buffer, a redirect, or the frame went away)`, { entry: e });
+  }
+  const max = p.max_bytes ?? 20 * 1024 * 1024;
+  let body: string = r.body ?? "";
+  const b64enc = !!r.base64Encoded;
+  const size = b64enc ? Math.floor((body.length * 3) / 4) : new TextEncoder().encode(body).length;
+  let truncated = false;
+  if (size > max) {
+    truncated = true;
+    body = b64enc ? body.slice(0, Math.floor(max / 3) * 4) : body.slice(0, max);
+  }
+  let post: string | undefined = e.post_data;
+  if (p.include_request && e.has_post_data && !post) {
+    try {
+      post = (await api.debugger.sendCommand(e.session_id ? { tabId, sessionId: e.session_id } : { tabId }, "Network.getRequestPostData", { requestId: e.request_id })).postData;
+    } catch {}
+  }
+  return { ...e, ...(p.include_request ? { post_data: post } : { post_data: undefined, request_headers: undefined }), base64: b64enc, body, size, truncated };
+}
 
 // ---------------------------------------------------------------- native port
 let port: any = null;
@@ -523,6 +662,25 @@ async function cdpClick(tabId: number, x: number, y: number, button = "left", cl
     await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: i });
   }
 }
+async function cdpMove(tabId: number, x: number, y: number, buttons = 0, button = "none") {
+  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, buttons, button });
+}
+const CDP_BUTTONS: Record<string, number> = { left: 1, right: 2, middle: 4 };
+async function cdpDrag(tabId: number, a: { x: number; y: number }, b: { x: number; y: number }, button = "left", steps = 12, durationMs = 300) {
+  const buttons = CDP_BUTTONS[button] ?? 1;
+  await cdpMove(tabId, a.x, a.y);
+  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: a.x, y: a.y, button, buttons, clickCount: 1 });
+  const delay = Math.max(0, durationMs / steps);
+  for (let i = 1; i <= steps; i++) {
+    await cdpMove(tabId, a.x + ((b.x - a.x) * i) / steps, a.y + ((b.y - a.y) * i) / steps, buttons, button);
+    if (delay) await sleep(delay);
+  }
+  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: b.x, y: b.y, button, buttons: 0, clickCount: 1 });
+}
+async function cdpWheel(tabId: number, x: number, y: number, dx: number, dy: number) {
+  await cdpMove(tabId, x, y);
+  await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: dx, deltaY: dy });
+}
 function wantTrusted(params: any) {
   const t = params.trusted ?? "auto";
   if (t === false || t === "false") return false;
@@ -649,6 +807,10 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
   switch (method) {
     case "ping":
       return { pong: true, browser: BROWSER };
+    case "ext.probe":
+      // the native host looks for this value on disk to learn which profile directory we live in
+      await api.storage.local.set({ nhProbe: String(p.nonce) });
+      return { ok: true };
     case "ext.setLabel": {
       const label = p.label ? String(p.label).trim() : "";
       if (label && !/^[\w.-]{1,32}$/.test(label)) throw new RpcError(ErrorCodes.BAD_PARAMS, "label must match [A-Za-z0-9_.-]{1,32}");
@@ -686,6 +848,16 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
       return { tabs: visible.map(tabInfo), current: current.get(session) ?? null };
     }
     case "tabs.open": {
+      if (p.capture_network && !IS_FIREFOX && p.url && p.url !== "about:blank") {
+        // open blank, start capturing, then load the URL so the first requests are recorded too
+        const r = await dispatch("tabs.open", { ...p, url: "about:blank", capture_network: false }, session, policy);
+        const tabId = r.tab.id;
+        await captureStart(tabId, typeof p.capture_network === "object" ? p.capture_network : {});
+        await navAndWait(tabId, () => api.tabs.update(tabId, { url: p.url }), p.wait ?? "load", p.timeout ?? 30000).catch((e) => {
+          if (p.wait !== "none") throw e;
+        });
+        return { ...r, tab: tabInfo(await api.tabs.get(tabId)), capture: captureStatus(tabId) };
+      }
       const url = p.url || "about:blank";
       const where = p.window ?? "dedicated";
       let tab: any;
@@ -786,8 +958,9 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
   }
 
   // ---------------- per-tab methods (serialized)
-  const write = !["page.snapshot", "page.content", "page.html", "page.console", "page.network", "media.list", "media.head", "page.waitFor"].includes(method);
+  const write = !["page.snapshot", "page.content", "page.html", "page.console", "page.network", "page.networkBody", "media.list", "media.head", "page.waitFor"].includes(method);
   if (method === "media.head") return head(p.url);
+  if (method === "media.text") return mediaText(p);
   if (method === "media.fetch") return mediaFetch(p);
   if (method === "media.browserDownload") return browserDownload(p);
   const tabId = await resolveTab(p, session, policy, write);
@@ -815,6 +988,11 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       return { url: t.url, title: t.title };
     }
     case "page.waitFor": {
+      if (p.ms !== undefined && !p.text && !p.selector) {
+        const ms = Math.max(0, Math.min(60000, Number(p.ms) || 0));
+        await sleep(ms);
+        return { ok: true, waited_ms: ms };
+      }
       const deadline = Date.now() + (p.timeout ?? 10000);
       let last: any;
       while (Date.now() < deadline) {
@@ -858,6 +1036,16 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
     case "page.screenshot":
       return screenshot(tabId, session, p);
     case "page.click": {
+      if (p.x !== undefined || p.y !== undefined) {
+        const pt = await content(tabId, session, "at", p);
+        if (!pt.hidden && (await trustedReady(tabId, p))) {
+          const fresh = await content(tabId, session, "at", p); // the debugger infobar can resize the viewport
+          await cdpClick(tabId, fresh.x, fresh.y, p.button ?? "left", p.double ? 2 : 1);
+          return { clicked: fresh.target, x: fresh.x, y: fresh.y, ...(fresh.frame ? { frame: fresh.frame } : {}), viewport: fresh.viewport, trusted: true };
+        }
+        const r = await content(tabId, session, "click_at", p);
+        return { ...r, ...(pt.frame ? { frame: pt.frame, note: "the point is inside an iframe; synthetic events stop at the iframe element (use trusted input on Chrome)" } : {}), viewport: pt.viewport, trusted: false };
+      }
       const info = await content(tabId, session, "locate", p);
       if (!info.hidden && (await trustedReady(tabId, p))) {
         const fresh = await content(tabId, session, "locate", p);
@@ -870,6 +1058,14 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       return { clicked: info.desc, trusted: false };
     }
     case "page.hover": {
+      if (p.x !== undefined || p.y !== undefined) {
+        const pt = await content(tabId, session, "at", p);
+        if (!pt.hidden && (await trustedReady(tabId, p))) {
+          await cdpMove(tabId, pt.x, pt.y);
+          return { hovered: pt.target, x: pt.x, y: pt.y, trusted: true };
+        }
+        return { ...(await content(tabId, session, "hover_at", p)), trusted: false };
+      }
       if (await trustedReady(tabId, p)) {
         const l = await content(tabId, session, "locate", p);
         if (!l.hidden) {
@@ -912,8 +1108,31 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       }
       return { ...(await content(tabId, session, "press", p)), trusted: false };
     }
-    case "page.scroll":
+    case "page.scroll": {
+      if (p.x !== undefined || p.y !== undefined) {
+        // mouse wheel at a viewport point (zooms maps/3D viewers, scrolls the element under the pointer)
+        const pt = await content(tabId, session, "at", p);
+        if (!pt.hidden && (await trustedReady(tabId, p))) {
+          await cdpWheel(tabId, pt.x, pt.y, p.dx || 0, p.dy ?? 100);
+          await sleep(100);
+          const m = await content(tabId, session, "metrics", {});
+          return { wheel: pt.target, x: pt.x, y: pt.y, dx: p.dx || 0, dy: p.dy ?? 100, scrollX: m.scrollX, scrollY: m.scrollY, trusted: true };
+        }
+        return { ...(await content(tabId, session, "wheel_at", p)), trusted: false };
+      }
       return content(tabId, session, "scroll", p);
+    }
+    case "page.drag": {
+      for (const k of ["x", "y", "to_x", "to_y"]) if (!Number.isFinite(Number(p[k]))) throw new RpcError(ErrorCodes.BAD_PARAMS, "x, y, to_x and to_y (viewport CSS pixels) are required");
+      const pt = await content(tabId, session, "at", p);
+      await content(tabId, session, "at", { x: p.to_x, y: p.to_y });
+      if (!pt.hidden && (await trustedReady(tabId, p))) {
+        const a = await content(tabId, session, "at", p);
+        await cdpDrag(tabId, { x: a.x, y: a.y }, { x: Number(p.to_x), y: Number(p.to_y) }, p.button ?? "left", Math.max(1, Math.min(200, p.steps ?? 12)), p.duration_ms ?? 300);
+        return { dragged: a.target, from: { x: a.x, y: a.y }, to: { x: Number(p.to_x), y: Number(p.to_y) }, trusted: true };
+      }
+      return { ...(await content(tabId, session, "drag_at", p)), trusted: false };
+    }
     case "page.evaluate": {
       if (!IS_FIREFOX && (await dbgAttach(tabId))) {
         const r = await cdp(tabId, "Runtime.evaluate", { expression: String(p.expression), returnByValue: true, awaitPromise: true, userGesture: true });
@@ -954,7 +1173,20 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       if (p.level) logs = logs.filter((l: any) => l.level === p.level);
       return { logs: logs.slice(-(p.limit ?? 200)) };
     }
+    case "page.networkCapture":
+      if (p.enable === false) return captureStop(tabId);
+      if (p.enable === undefined && !p.url_regex && !p.headers && !p.max_entries) return captureStatus(tabId);
+      return captureStart(tabId, p);
+    case "page.networkBody":
+      return captureBody(tabId, p);
     case "page.network": {
+      if (captures.has(tabId) && p.source !== "webRequest") {
+        const c = captures.get(tabId)!;
+        const list = capList(tabId, p);
+        const out = list.slice(-(p.limit ?? 200)).map(({ session_id, post_data, request_headers, response_headers, ...rest }) => ({ ...rest, ...(post_data !== undefined || rest.has_post_data ? { has_post_data: true } : {}) }));
+        if (p.clear) c.entries.clear();
+        return { source: "cdp", capturing: !c.detached, total: list.length, entries: out };
+      }
       let entries = netLog.get(tabId) ?? [];
       if (p.url_regex) {
         const re = new RegExp(p.url_regex, "i");
@@ -963,12 +1195,14 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
       if (p.type) entries = entries.filter((e) => e.type === p.type);
       const out = entries.slice(-(p.limit ?? 200));
       if (p.clear) netLog.set(tabId, []);
-      return { entries: out };
+      return { source: "webRequest", entries: out };
     }
     case "media.list":
       return mediaList(tabId, session, p);
     case "media.head":
       return head(p.url);
+    case "media.text":
+      return mediaText(p);
     case "media.fetch":
       return mediaFetch(p);
     case "media.browserDownload":
@@ -977,7 +1211,29 @@ async function tabMethod(method: string, p: any, session: string, policy: any, t
   throw new RpcError(ErrorCodes.BAD_PARAMS, `unknown method ${method}`);
 }
 
+/** Screenshot; for viewport shots `scale: "css"` resizes to CSS pixels so image (x, y) == click/drag (x, y). */
 async function screenshot(tabId: number, session: string, p: any) {
+  const viewportShot = !p.full_page && !p.ref && !p.selector;
+  const r: any = await rawScreenshot(tabId, session, p);
+  if (!viewportShot) return r;
+  const m = await content(tabId, session, "metrics", {}).catch(() => null);
+  if (!m) return r;
+  const fmt = p.format === "jpeg" ? "jpeg" : "png";
+  const bmp = await createImageBitmap(await (await fetch(`data:${r.mime};base64,${r.data}`)).blob());
+  const meta = { viewport: { width: m.innerWidth, height: m.innerHeight, dpr: m.dpr }, scroll: { x: m.scrollX, y: m.scrollY } };
+  const quality = p.quality !== undefined ? Math.max(0.05, Math.min(1, Number(p.quality) / 100)) : 0.8;
+  if ((p.scale ?? "device") === "css" && (bmp.width !== m.innerWidth || bmp.height !== m.innerHeight)) {
+    const c = new OffscreenCanvas(m.innerWidth, m.innerHeight);
+    const ctx = c.getContext("2d")!;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bmp, 0, 0, m.innerWidth, m.innerHeight);
+    const out = await c.convertToBlob({ type: `image/${fmt}`, ...(fmt === "jpeg" ? { quality } : {}) });
+    return { mime: `image/${fmt}`, data: b64(new Uint8Array(await out.arrayBuffer())), width: m.innerWidth, height: m.innerHeight, scale: "css", ...meta };
+  }
+  return { ...r, width: bmp.width, height: bmp.height, scale: bmp.width === m.innerWidth ? "css" : "device", ...meta };
+}
+
+async function rawScreenshot(tabId: number, session: string, p: any) {
   const t = await api.tabs.get(tabId);
   if (!t.active) {
     await activate(tabId);
@@ -993,7 +1249,7 @@ async function screenshot(tabId: number, session: string, p: any) {
       const m = await content(tabId, session, "metrics", {});
       rect = { x: 0, y: 0, width: m.scrollWidth, height: m.scrollHeight };
     }
-    const d = await api.tabs.captureTab(tabId, { format: fmt, ...(rect ? { rect } : {}), scale: p.scale ?? undefined });
+    const d = await api.tabs.captureTab(tabId, { format: fmt, ...(rect ? { rect } : {}), ...(typeof p.scale === "number" ? { scale: p.scale } : {}), ...(fmt === "jpeg" ? { quality: p.quality ?? 80 } : {}) });
     return { mime: `image/${fmt}`, data: await dataUrlToB64(d) };
   }
   // Chrome: CDP renders a fresh frame even when the window is occluded (captureVisibleTab would return a stale one)
@@ -1003,7 +1259,7 @@ async function screenshot(tabId: number, session: string, p: any) {
       const l = await content(tabId, session, "locate", { ...p, scroll: true });
       clip = { x: l.rect.x + l.scrollX, y: l.rect.y + l.scrollY, width: Math.max(1, l.rect.width), height: Math.max(1, l.rect.height), scale: 1 };
     }
-    const r = await cdp(tabId, "Page.captureScreenshot", { format: fmt, ...(clip ? { clip } : {}) });
+    const r = await cdp(tabId, "Page.captureScreenshot", { format: fmt, ...(fmt === "jpeg" ? { quality: p.quality ?? 80 } : {}), ...(clip ? { clip } : {}) });
     return { mime: `image/${fmt}`, data: r.data };
   }
   if (p.full_page && (await dbgAttach(tabId))) {
@@ -1055,11 +1311,27 @@ async function mediaList(tabId: number, session: string, p: any) {
   return { tab: tabId, page_url: t.url, ...res, streams, blob_media: dom.blob_media, note: streams ? "streams are detection-only; use an external downloader (yt-dlp/ffmpeg) with the manifest URL" : undefined };
 }
 
+// small text resources (HLS/DASH manifests, keys as base64) fetched with the browser's cookies
+async function mediaText(p: any) {
+  const r = await fetch(p.url, { credentials: "include" });
+  if (!r.ok) throw new RpcError(ErrorCodes.NOT_FOUND, `HTTP ${r.status} for ${p.url}`, { status: r.status });
+  const max = p.maxBytes ?? 20 * 1024 * 1024;
+  const len = Number(r.headers.get("content-length") || 0);
+  if (len > max) throw new RpcError(ErrorCodes.POLICY_DENIED, `too large (${len} > ${max})`);
+  const buf = new Uint8Array(await r.arrayBuffer());
+  if (buf.length > max) throw new RpcError(ErrorCodes.POLICY_DENIED, `too large (${buf.length} > ${max})`);
+  return { url: r.url || p.url, status: r.status, mime: r.headers.get("content-type") || undefined, ...(p.binary ? { base64: b64(buf) } : { text: new TextDecoder().decode(buf) }) };
+}
+
 // stream a URL to the host in chunks (uses the browser's cookies via host permissions)
 async function mediaFetch(p: any) {
   const { url, transfer } = p;
   const max = p.maxBytes ?? 50 * 1024 * 1024;
-  const r = await fetch(url, { credentials: "include" });
+  const r = await fetch(url, { credentials: "include", ...(p.range ? { headers: { Range: `bytes=${p.range}` } } : {}) });
+  if (p.range && r.status === 200) {
+    r.body?.cancel().catch(() => {});
+    throw new RpcError(ErrorCodes.UNSUPPORTED, `server ignored the Range header for ${url}`, { noRange: true });
+  }
   if (!r.ok) throw new RpcError(ErrorCodes.NOT_FOUND, `HTTP ${r.status}`, { status: r.status });
   const mime = r.headers.get("content-type") || undefined;
   const len = Number(r.headers.get("content-length") || 0) || undefined;

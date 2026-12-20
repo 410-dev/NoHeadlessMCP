@@ -10,14 +10,18 @@ Chrome / Firefox ── NoHeadless extension ──(native messaging)── nohe
 * Agents work in their **own tabs** (a dedicated window per session). They can't touch your tabs unless you grant one.
 * Page reading: accessibility snapshot with element refs, Markdown (Readability), text, links, rendered/source HTML, screenshots.
 * Actions: click, type, fill forms, keys, select, hover, scroll, wait. On Chrome, input is **trusted** (via `chrome.debugger`).
-* Media: collect and filter images, video, audio, documents, archives, embeds and **HLS/DASH manifests** (detection only). Downloads use the **browser session**, so cookies and logins apply.
+* **Viewport coordinates** for canvas/WebGL pages (3D tours such as Matterport, maps, games): `click`/`hover`/`drag`/`scroll` (wheel) at `x, y`, with screenshots in the same CSS-pixel scale.
+* **Response bodies** (Chrome): `network_capture` + `network_body`, including XHR/fetch inside cross-origin iframes.
+* Media: collect and filter images, video, audio, documents, archives, embeds and HLS/DASH manifests. Downloads use the **browser session**, so cookies and logins apply. **HLS and DASH streams are downloaded** (segments, AES-128, separate audio) and remuxed to `.mp4` with ffmpeg.
+* **Profiles on demand**: a request for a profile (`chrome`, `chrome:main`) that has no window open starts a minimized window in it.
 * Concurrent sessions with tab ownership, a policy file, and an audit log.
 
 ## Requirements
 
 * Node.js ≥ 20 and pnpm
+* Optional: ffmpeg (to remux downloaded HLS/DASH streams into one `.mp4`; tests use it to generate stream fixtures)
 * Google Chrome ≥ 116 (or Chromium/Brave/Edge), and/or Firefox ≥ 128
-* macOS or Linux (Windows: the manifest/registry install is implemented but untested)
+* macOS or Linux (Windows: the manifest/registry install and profile launching are implemented but untested on a real machine)
 
 ## Install
 
@@ -93,12 +97,29 @@ Each HTTP MCP session gets its own browser session, with its own window and tabs
 | Browsers | `browsers_list`, `browser_select` |
 | Tabs | `tabs_list`, `tab_open` (`ttl_minutes`, `keep`), `tab_close`, `tab_focus`, `tab_claim`, `tab_keep`, `tabs_cleanup` |
 | Navigation | `navigate`, `back`, `forward`, `reload`, `wait_for` |
-| Read | `snapshot`, `get_content` (markdown/text/links), `get_html` (rendered/source, strip, shadow DOM, iframes, save_to), `screenshot` (viewport/element/full page) |
-| Act | `click`, `type`, `fill_form`, `press_key`, `select_option`, `hover`, `scroll` |
-| Debug | `console_logs`, `network_log`, `evaluate` (off by default) |
+| Read | `snapshot`, `get_content` (markdown/text/links), `get_html` (rendered/source, strip, shadow DOM, iframes, save_to), `screenshot` (viewport/element/full page; CSS-pixel scale, png/jpeg) |
+| Act | `click` (ref/selector or `x,y`), `drag`, `hover`, `scroll` (or wheel at `x,y`), `type`, `fill_form`, `press_key`, `select_option`, `wait_for` (incl. `ms`) |
+| Network | `network_log`, `network_capture`, `network_body` (Chrome) |
+| Debug | `console_logs`, `evaluate` (off by default) |
 | Media | `list_media`, `download_media` |
 
 A typical agent loop: `tab_open`, then `snapshot` (to get `[ref=e12]`), then `click`/`type` with that ref, then `snapshot` again. Page content comes back wrapped in `<untrusted-page-content>`.
+
+### Canvas / 3D pages (Matterport, maps, games)
+
+These pages draw into a `<canvas>`, so a snapshot has nothing to click. Work from screenshots instead:
+
+* `screenshot` returns the viewport at **CSS-pixel scale** by default (plus a line like `viewport 1280x757 CSS px … = click coordinates`), so a point you see in the image is the `x, y` you pass to the action tools. Use `format: "jpeg"` to keep images small; `scale: "device"` gives the full Retina resolution.
+* `click {x, y}` (also `button`, `double`), `hover {x, y}`, `drag {x, y, to_x, to_y, steps, duration_ms}`, `scroll {x, y, dy}` (mouse wheel at that point).
+* On Chrome these are trusted CDP mouse events, so they also reach cross-origin iframes (an embedded Matterport showcase). Firefox dispatches synthetic pointer/mouse/wheel events in the top document.
+* `wait_for {ms}` waits for camera moves and animations.
+* The result names the element under the point and returns the viewport size; points outside the viewport are refused.
+
+Matterport, for example: click a floor marker to walk there, `drag` left/right to look around, wheel to zoom, `press_key ArrowUp` to step forward.
+
+### Response bodies (Chrome)
+
+`network_capture {enable: true}` starts recording the tab's requests through the DevTools protocol (also inside out-of-process iframes). Only requests made after that are captured, so enable it and then navigate/reload, or open the tab with `tab_open {url, capture_network: true}`. While it runs, `network_log` entries carry a `request_id`. `network_body {request_id | url_regex, type, mime}` returns the body: text inline (as untrusted data), images as images, other binary as base64 or into `save_to`. `include_request` adds request headers and the POST body. Firefox reports `unsupported`.
 
 ## Several profiles / browsers: labels
 
@@ -124,6 +145,27 @@ nohead label main --host-pid 4649              # label the instance served by th
 * **Minimized windows.** Pass `tab_open {window_state: "minimized"}` to open the agent's window minimized, so it stays out of your way. Pages still load and can be read, and Chrome screenshots still work through CDP.
 * **Keep a window open (macOS).** Chrome unloads a profile shortly after its **last window closes**, which disconnects that profile's extension. Keep at least one window of each profile you use open; a minimized one is fine.
 * **"Ask where to save".** If the profile has this setting on, the browser download path can't run unattended. NoHeadless detects the prompt, cancels it and returns an error; use `method: "fetch"` for such profiles.
+
+## Profiles on demand
+
+The extension only runs while its profile is loaded, and macOS unloads a Chrome profile when its last window closes. When a request names an instance (`--browser chrome:main`, `browser_select`, `X-Nohead-Browser`, or the default `chrome`) that isn't connected, NoHeadless opens a window in that profile and waits for its extension (usually about a second):
+
+* The window shows a small NoHeadless page and **minimizes itself**; it keeps the profile loaded.
+* It works for local clients (CLI, SDKs, `nohead mcp`) and through the gateway (the gateway asks any linked native host on that machine to open it).
+* `browsers_list` lists such profiles with `online: false, launchable: true`.
+* macOS, Linux and Windows: the browser is started as `--profile-directory=<dir>` (`open -na <App>` on macOS, the browser executable elsewhere). Chrome, Chromium, Edge, Brave and Vivaldi are recognized; custom `--user-data-dir` setups are kept.
+* Turn it off with `"autoLaunchProfiles": false` (or `NOHEAD_AUTO_LAUNCH=0` for one client).
+
+Which profile directory belongs to which instance is learned automatically: when an extension connects, its native host writes a nonce into the extension's storage and finds it under the browser's user data dir. Other profiles that have the extension installed are found at the same time (their label is read from storage). This needs read access to the user data dir. On macOS that folder is usually off-limits to other programs, so map the profiles once by hand. The directory name is the last part of "Profile Path" in `chrome://version`:
+
+```bash
+nohead profile                                  # known profiles: id, directory, online/offline, source
+nohead profile set chrome "NoHeadless Dev"      # unlabeled instance
+nohead profile set chrome:main Default
+nohead profile launch chrome:main               # open it now
+```
+
+The map lives in `~/.nohead/config.json` (`profileDirs`); discovered profiles go to `~/.nohead/profiles.json`. Firefox profiles aren't launched; an extension loaded with `web-ext` is temporary anyway.
 
 ## Tab lifetime (TTL)
 
@@ -177,6 +219,13 @@ nohead screenshot --full -o page.png
 nohead media --kind image --min-width 800 --ext jpg,webp
 nohead media --kind stream --json                         # HLS/DASH manifests
 nohead media --kind image --json | nohead media download --from - -o hn-images
+nohead media download https://example.com/master.m3u8 --quality 720   # HLS/DASH -> .mp4
+nohead click --x 640 --y 400                              # viewport coordinates (canvas / WebGL)
+nohead drag 900 400 400 400 --duration 600                # rotate a 3D view
+nohead wheel 640 400 --dy -300                            # mouse wheel at a point
+nohead screenshot --css --jpeg -o view.jpg                # CSS-pixel scale = click coordinates
+nohead capture on && nohead reload && nohead body --regex "api/graph" -o body.json   # (Chrome)
+nohead profile                                            # profiles opened on demand
 nohead call page.snapshot '{"selector":"main"}'           # raw JSON-RPC
 ```
 
@@ -222,7 +271,12 @@ Filters: `kind`, `ext`, `mime` (`image/*`), `min_width`/`min_height`, `min_bytes
 
 * **Files up to `fetchMaxBytes`** (default 50 MB) are fetched inside the extension with the browser's cookies, then streamed in chunks to the host.
 * **Larger files** go through the browser's own download manager and are then moved into place.
-* **Streams** are detection-only. Pass the manifest URL to yt-dlp or ffmpeg.
+* **HLS (`.m3u8`) and DASH (`.mpd`) streams** are downloaded segment by segment through the extension (so cookies apply), then assembled:
+  * HLS: master playlists (variant by `quality`), separate `EXT-X-MEDIA` audio, `EXT-X-MAP` (fMP4), `EXT-X-BYTERANGE`, **AES-128** (keys fetched with the browser session).
+  * DASH: `SegmentTemplate` (`$Number$`/`$Time$`, `SegmentTimeline`), `SegmentList`, `SegmentBase`/single files, multiple periods, separate video/audio adaptation sets.
+  * With **ffmpeg** installed, the tracks are remuxed (`-c copy`) into one `.mp4` (`.m4a` for audio-only). Without it, or with `remux: false`, you get the raw tracks (`.ts`/`.mp4` + `.audio.m4a`).
+  * Options: `quality` (`best`, `worst` or a max height like `720`), `audio` (default true), `segment_concurrency` (default 6), `streams: "skip"`.
+  * Not supported: DRM (SAMPLE-AES, Widevine/PlayReady `ContentProtection`) and live DASH. A live HLS playlist downloads the segments listed at that moment.
 
 All files land in `downloadDir` (default `~/Downloads/nohead`), with path-traversal protection, file name sanitizing, de-duplicated names and an executable blocklist.
 
@@ -247,6 +301,8 @@ The file is reloaded automatically when it changes.
 | `tabGroups` | `false` | group agent tabs (Chrome saves groups to the bookmarks bar, hence off) |
 | `closeTabsOnSessionEnd` | `false` | close a session's tabs when its client disconnects (otherwise they become *orphaned*, and any session can claim them) |
 | `audit` | `true` | append every call to `~/.nohead/audit.log` |
+| `autoLaunchProfiles` | `true` | open a window in a known profile when a request names an instance that isn't connected |
+| `profileDirs` | `{}` | manual profile map for that, e.g. `{"chrome": "NoHeadless Dev", "chrome:main": "Default"}` |
 
 ## Security model
 
@@ -260,6 +316,7 @@ The file is reloaded automatically when it changes.
 ## Tests
 
 ```bash
+node tests/unit/run.mjs           # no browser: HLS/DASH parsing + download/decrypt/remux, profile mapping
 pnpm test:e2e                     # both connected browsers (needs Chrome + Firefox with the extension)
 node tests/e2e/run.mjs --browser chrome --only media
 python3 -I tests/e2e/python_smoke.py
@@ -268,12 +325,15 @@ NOHEAD_URL=http://<gw>:7333 node tests/e2e/gateway.mjs   # gateway auth/isolatio
 node tests/e2e/oauth.mjs https://<public host> chrome      # OAuth discovery/registration/consent/PKCE/refresh/revoke
 ```
 
-The suite starts a local fixture server and drives the real browsers over MCP. It has 37 tests per browser, covering:
+The suite starts a local fixture server and drives the real browsers over MCP. It has 45 tests per browser, covering:
 
 * tabs, navigation, snapshot and refs, actions, waits, HTML and content, screenshots, console and network
 * the evaluate policy
 * every media source and filter, plus HLS/DASH detection
 * downloads: the fetch path, cookie-protected files, the browser download path, the executable block, and path traversal
+* HLS (TS + AES-128 with a cookie-protected key, fMP4 + separate audio, byte ranges) and DASH downloads, checked with ffprobe; the fixtures are generated with ffmpeg
+* viewport-coordinate click/right/double click, drag, wheel and hover on a canvas, a click into a cross-origin iframe, CSS-scale screenshots
+* network capture and response bodies (Chrome), including a POST body and a cross-site iframe request
 * parallel sessions with tab isolation
 * MCP over HTTP with auth, and the CLI
 

@@ -342,6 +342,112 @@ function locate(session: string, p: any) {
   const rect = absRect(el);
   return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, rect, dpr: devicePixelRatio, scrollX, scrollY, desc: describe(el), visible: isVisible(el), hidden: document.visibilityState === "hidden" };
 }
+// ---- viewport coordinates (CSS px from the top-left of the top-level viewport)
+function checkPoint(p: any) {
+  const x = Number(p.x), y = Number(p.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) fail("bad_params", "x and y (viewport CSS pixels) are required");
+  if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) fail("bad_params", `point (${x}, ${y}) is outside the viewport (${innerWidth}x${innerHeight} CSS px)`, { viewport: { width: innerWidth, height: innerHeight } });
+  return { x, y };
+}
+function elementAt(x: number, y: number): Element | null {
+  let el = document.elementFromPoint(x, y);
+  // descend into open shadow roots
+  while (el && (el as any).shadowRoot) {
+    const inner = (el as any).shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  return el;
+}
+function at(p: any) {
+  const { x, y } = checkPoint(p);
+  const el = elementAt(x, y);
+  return {
+    x, y,
+    target: el ? describeAt(el) : null,
+    frame: el?.tagName === "IFRAME" ? (el as HTMLIFrameElement).src || "(iframe)" : undefined,
+    viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio },
+    hidden: document.visibilityState === "hidden",
+  };
+}
+function describeAt(el: Element) {
+  const d = describe(el);
+  const id = el.id ? `#${el.id}` : "";
+  const cls = typeof (el as HTMLElement).className === "string" && (el as HTMLElement).className.trim() ? "." + (el as HTMLElement).className.trim().split(/\s+/).slice(0, 2).join(".") : "";
+  return `${d} <${el.tagName.toLowerCase()}${id}${cls}>`;
+}
+const BTN: Record<string, number> = { left: 0, middle: 1, right: 2 };
+const BTNS: Record<string, number> = { left: 1, middle: 4, right: 2 };
+function pointerAt(el: Element, type: string, x: number, y: number, extra: any = {}) {
+  const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x + screenX, screenY: y + screenY, ...extra };
+  const E = type.startsWith("pointer") ? PointerEvent : type === "wheel" ? WheelEvent : MouseEvent;
+  return el.dispatchEvent(new E(type, { pointerId: 1, isPrimary: true, pointerType: "mouse", ...init } as any));
+}
+function clickAt(p: any) {
+  const { x, y } = checkPoint(p);
+  const el = elementAt(x, y) ?? fail("not_found", `nothing at (${x}, ${y})`);
+  const b = p.button ?? "left";
+  const button = BTN[b] ?? 0, buttons = BTNS[b] ?? 1;
+  for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) pointerAt(el, t, x, y);
+  const n = p.double ? 2 : 1;
+  for (let i = 1; i <= n; i++) {
+    pointerAt(el, "pointerdown", x, y, { button, buttons, detail: i });
+    pointerAt(el, "mousedown", x, y, { button, buttons, detail: i });
+    if (i === 1 && (el as HTMLElement).focus) (el as HTMLElement).focus({ preventScroll: true });
+    pointerAt(el, "pointerup", x, y, { button, buttons: 0, detail: i });
+    pointerAt(el, "mouseup", x, y, { button, buttons: 0, detail: i });
+    if (b === "left") pointerAt(el, "click", x, y, { button, detail: i });
+    else if (b === "right") pointerAt(el, "contextmenu", x, y, { button, buttons: 0 });
+    else pointerAt(el, "auxclick", x, y, { button });
+  }
+  if (p.double && b === "left") pointerAt(el, "dblclick", x, y, { button, detail: 2 });
+  return { clicked: describeAt(el), x, y };
+}
+function hoverAt(p: any) {
+  const { x, y } = checkPoint(p);
+  const el = elementAt(x, y) ?? fail("not_found", `nothing at (${x}, ${y})`);
+  for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) pointerAt(el, t, x, y);
+  return { hovered: describeAt(el), x, y };
+}
+async function dragAt(p: any) {
+  const a = checkPoint(p);
+  const b = checkPoint({ x: p.to_x, y: p.to_y });
+  const el = elementAt(a.x, a.y) ?? fail("not_found", `nothing at (${a.x}, ${a.y})`);
+  const btn = p.button ?? "left";
+  const button = BTN[btn] ?? 0, buttons = BTNS[btn] ?? 1;
+  const steps = Math.max(1, Math.min(200, p.steps ?? 12));
+  const delay = Math.max(0, (p.duration_ms ?? 300) / steps);
+  pointerAt(el, "pointermove", a.x, a.y);
+  pointerAt(el, "pointerdown", a.x, a.y, { button, buttons });
+  pointerAt(el, "mousedown", a.x, a.y, { button, buttons });
+  try { (el as any).setPointerCapture?.(1); } catch {}
+  let last = el;
+  for (let i = 1; i <= steps; i++) {
+    const x = a.x + ((b.x - a.x) * i) / steps, y = a.y + ((b.y - a.y) * i) / steps;
+    last = elementAt(x, y) ?? last;
+    const tgt = el.isConnected ? el : last;
+    pointerAt(tgt, "pointermove", x, y, { buttons });
+    pointerAt(tgt, "mousemove", x, y, { buttons });
+    if (delay) await new Promise((r) => setTimeout(r, delay));
+  }
+  const end = el.isConnected ? el : last;
+  pointerAt(end, "pointerup", b.x, b.y, { button, buttons: 0 });
+  pointerAt(end, "mouseup", b.x, b.y, { button, buttons: 0 });
+  return { dragged: describeAt(el), from: a, to: b };
+}
+function wheelAt(p: any) {
+  const { x, y } = checkPoint(p);
+  const el = elementAt(x, y) ?? fail("not_found", `nothing at (${x}, ${y})`);
+  const notCanceled = pointerAt(el, "wheel", x, y, { deltaX: p.dx || 0, deltaY: p.dy ?? 100, deltaMode: 0 });
+  // synthetic wheel events don't scroll; emulate it when the page didn't handle the event
+  if (notCanceled) {
+    let s: Element | null = el;
+    while (s && s !== document.documentElement && !(s.scrollHeight > s.clientHeight && /(auto|scroll)/.test(getComputedStyle(s).overflowY))) s = s.parentElement;
+    (s && s !== document.documentElement ? s : window).scrollBy(p.dx || 0, p.dy ?? 100);
+  }
+  return { wheel: describeAt(el), x, y, dx: p.dx || 0, dy: p.dy ?? 100, scrollX, scrollY };
+}
+
 function mouse(el: Element, type: string, extra: any = {}) {
   const r = el.getBoundingClientRect();
   const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, ...extra };
@@ -637,7 +743,12 @@ async function handle(method: string, p: any, session: string): Promise<any> {
         return { ok: p.gone ? !present : present, url: location.href };
       }
       case "locate": return locate(session, p);
-      case "metrics": return { hidden: document.visibilityState === "hidden", scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight, innerWidth, innerHeight, dpr: devicePixelRatio };
+      case "at": return at(p);
+      case "click_at": return clickAt(p);
+      case "hover_at": return hoverAt(p);
+      case "drag_at": return dragAt(p);
+      case "wheel_at": return wheelAt(p);
+      case "metrics": return { hidden: document.visibilityState === "hidden", scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight, innerWidth, innerHeight, dpr: devicePixelRatio, scrollX, scrollY };
       case "click": {
         const el = resolve(session, p);
         syntheticClick(el, !!p.double);

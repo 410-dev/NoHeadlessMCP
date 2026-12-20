@@ -4,6 +4,8 @@ import { randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, unlinkSync, chmodSync, mkdirSync, renameSync, copyFileSync, statSync } from "node:fs";
 import { join, resolve, sep, basename, extname, dirname } from "node:path";
 import { VERSION, ErrorCodes, streamTypeOf } from "@nohead/protocol";
+import { downloadStream, StreamError, type StreamFetcher } from "./streams.js";
+import { listLaunchable, parentBrowser, findProfileByNonce, profileDisplayName, recordProfile, recordDiscovered, recordInstall, siblingProfiles, loadProfiles, launchProfile } from "./profiles.js";
 import { SOCK_DIR, HOME, CONFIG_PATH, ensureDirs, loadPolicy, updatePolicy, urlAllowed, expandHome, log, audit } from "./config.js";
 import { hostname } from "node:os";
 import { watchFile } from "node:fs";
@@ -96,6 +98,7 @@ export async function runNativeHost(argv: string[]) {
         if (!server) startServer();
         pushPolicy();
         startLink();
+        learnProfile().catch((e) => log("profile discovery failed", String(e)));
         break;
       case "res": {
         const p = pending.get(msg.id);
@@ -123,6 +126,37 @@ export async function runNativeHost(argv: string[]) {
       case "log":
         log("ext:", msg.level, msg.msg);
         break;
+    }
+  }
+
+  /** record which browser profile this extension instance lives in (used to reopen it later) */
+  let profileInfo: any = null;
+  async function learnProfile() {
+    if (browser !== "chrome") return;
+    const pb = parentBrowser();
+    if (!pb) return;
+    if (!pb.custom) recordInstall(pb.exe, pb.app, pb.userDataDir);
+    const nonce = "nhprobe-" + randomBytes(12).toString("hex");
+    await toExt("", "ext.probe", { nonce }, 5000);
+    let dir: string | null = null;
+    for (let i = 0; i < 8 && !dir; i++) {
+      await new Promise((r) => setTimeout(r, 400 + i * 300));
+      dir = findProfileByNonce(pb.userDataDir, extHello.extensionId, nonce);
+    }
+    if (!dir) return log("profile discovery: nonce not found under", pb.userDataDir, "(no read access? set profileDirs in config.json, see chrome://version)");
+    const label = extHello?.label ?? null;
+    profileInfo = { id: label ? `chrome:${label}` : "chrome", browser: "chrome", label, exe: pb.exe, app: pb.app, userDataDir: pb.userDataDir, customUserDataDir: pb.custom || undefined, profileDir: dir, profileName: profileDisplayName(pb.userDataDir, dir), updated: new Date().toISOString() };
+    recordProfile(profileInfo);
+    log("profile", profileInfo.id, "=", dir, profileInfo.profileName ?? "");
+    // other profiles with the extension installed (so they can be opened before they ever connected)
+    const sib = siblingProfiles(pb.userDataDir, extHello.extensionId, dir);
+    const ids = new Map<string, number>();
+    for (const [, l] of sib) ids.set(l ? `chrome:${l}` : "chrome", (ids.get(l ? `chrome:${l}` : "chrome") ?? 0) + 1);
+    for (const [d, l] of sib) {
+      const id = l ? `chrome:${l}` : "chrome";
+      if (id === profileInfo.id || ids.get(id)! > 1) continue; // ambiguous
+      if (recordDiscovered({ id, browser: "chrome", label: l, exe: pb.exe, app: pb.app, userDataDir: pb.userDataDir, customUserDataDir: pb.custom || undefined, profileDir: d, profileName: profileDisplayName(pb.userDataDir, d), updated: new Date().toISOString() }))
+        log("discovered profile", id, "=", d);
     }
   }
 
@@ -289,6 +323,15 @@ export async function runNativeHost(argv: string[]) {
         return { browser, label: extHello?.label ?? null, version: VERSION, extension: extHello, pid: process.pid, socket: sockPath, session: c.session, hostname: hostname() };
       case "host.policy":
         return policy;
+      case "host.profiles":
+        return { profiles: listLaunchable(), self: profileInfo };
+      case "host.launchProfile": {
+        if (!c.admin) throw new HostError(ErrorCodes.POLICY_DENIED, "admin only");
+        if (!policy.autoLaunchProfiles) throw new HostError(ErrorCodes.POLICY_DENIED, "autoLaunchProfiles is off");
+        const r = launchProfile(params.browser);
+        if (!r.launched) throw new HostError(ErrorCodes.NOT_FOUND, r.reason ?? "cannot launch");
+        return { launched: true, id: r.profile!.id, profileDir: r.profile!.profileDir, profileName: r.profile!.profileName };
+      }
       case "host.setPolicy": {
         if (!c.admin) throw new HostError(ErrorCodes.POLICY_DENIED, "admin only");
         let next;
@@ -308,6 +351,8 @@ export async function runNativeHost(argv: string[]) {
         return { session: c.session, persistent: c.persistent };
       case "media.download":
         return mediaDownload(c, params);
+      case "ext.probe":
+        throw new HostError(ErrorCodes.BAD_PARAMS, `${method} is internal`);
       case "ext.setLabel":
       case "admin.tabs":
       case "admin.closeTab":
@@ -315,6 +360,7 @@ export async function runNativeHost(argv: string[]) {
         if (!c.admin) throw new HostError(ErrorCodes.POLICY_DENIED, "admin only");
         break;
       case "media.fetch":
+      case "media.text":
       case "media.browserDownload":
         throw new HostError(ErrorCodes.BAD_PARAMS, `${method} is internal; use media.download`);
       case "page.evaluate":
@@ -386,7 +432,7 @@ export async function runNativeHost(argv: string[]) {
     const worker = async () => {
       while (idx < list.length) {
         const i = idx++;
-        results[i] = await downloadOne(c, list[i], dir, method, policy).catch((e: any) => ({ url: list[i].url, ok: false, error: String(e?.message ?? e), code: e?.code }));
+        results[i] = await downloadOne(c, list[i], dir, method, policy, p).catch((e: any) => ({ url: list[i].url, ok: false, error: String(e?.message ?? e), code: e?.code }));
       }
     };
     const n = Math.max(1, Math.min(p.concurrency ?? policy.maxConcurrentDownloads, policy.maxConcurrentDownloads, list.length));
@@ -394,21 +440,84 @@ export async function runNativeHost(argv: string[]) {
     return { dir, ok: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
   }
 
-  async function downloadOne(c: Client, it: { url: string; mime?: string; name?: string }, dir: string, method: string, policy: ReturnType<typeof loadPolicy>) {
+  /** stream a URL through the extension (browser cookies) into `dest` (via dest.part) */
+  async function fetchToFile(c: Client, url: string, dest: string, maxBytes: number, range?: string): Promise<{ bytes: number; mime?: string }> {
+    const transfer = randomBytes(8).toString("hex");
+    const part = dest + ".part";
+    const ws = createWriteStream(part, { mode: 0o644 });
+    let finish!: () => void;
+    const finished = new Promise<void>((r) => (finish = r));
+    const t = { chain: Promise.resolve(), ws, bytes: 0, finished, finish, error: undefined as string | undefined };
+    transfers.set(transfer, t);
+    try {
+      const r = await toExt(c.session, "media.fetch", { url, transfer, maxBytes, ...(range ? { range } : {}) }, 15 * 60 * 1000);
+      await Promise.race([finished, new Promise((_, rej) => setTimeout(() => rej(new Error("transfer did not finish")), 60000))]);
+      if (t.error) throw new HostError(ErrorCodes.INTERNAL, t.error);
+      moveFile(part, dest);
+      return { bytes: t.bytes, mime: r.mime };
+    } catch (e) {
+      try {
+        ws.destroy();
+        if (existsSync(part)) unlinkSync(part);
+      } catch {}
+      throw e;
+    } finally {
+      transfers.delete(transfer);
+    }
+  }
+
+  async function downloadStreamItem(c: Client, url: string, st: "hls" | "dash", name: string | undefined, dir: string, policy: ReturnType<typeof loadPolicy>, opts: any) {
+    const fetcher: StreamFetcher = {
+      text: async (u) => {
+        const r = await toExt(c.session, "media.text", { url: u }, 120000);
+        return { url: r.url || u, text: r.text };
+      },
+      binary: async (u) => Buffer.from((await toExt(c.session, "media.text", { url: u, binary: true, maxBytes: 1024 * 1024 }, 120000)).base64, "base64"),
+      toFile: async (u, p, range) => (await fetchToFile(c, u, p, Math.min(policy.fetchMaxBytes, policy.maxDownloadBytes), range)).bytes,
+      denied: (u) => (/^https?:/.test(u) ? urlAllowed(u, policy) : "only http(s) URLs can be downloaded"),
+    };
+    let base = name ? safeName("http://x/" + encodeURIComponent(name)) : safeName(url);
+    base = base.replace(/\.(m3u8|mpd|mp4|m4a|ts)$/i, "");
+    if (!name && /^(master|index|playlist|manifest|main|stream|video|chunklist.*)$/i.test(base)) {
+      try {
+        base = `${new URL(url).hostname}-${base}`;
+      } catch {}
+    }
+    try {
+      return await downloadStream(url, st, fetcher, {
+        dir,
+        baseName: base,
+        quality: opts.quality,
+        audio: opts.audio,
+        remux: opts.remux,
+        concurrency: opts.segment_concurrency,
+        maxBytes: policy.maxDownloadBytes,
+        uniquify,
+      });
+    } catch (e: any) {
+      if (e instanceof StreamError) throw new HostError(e.code, e.message, e.data);
+      throw e;
+    }
+  }
+
+  async function downloadOne(c: Client, it: { url: string; mime?: string; name?: string }, dir: string, method: string, policy: ReturnType<typeof loadPolicy>, opts: any = {}) {
     const url = it.url;
     if (!/^https?:/.test(url)) throw new HostError(ErrorCodes.BAD_PARAMS, "only http(s) URLs can be downloaded");
     const why = urlAllowed(url, policy);
     if (why) throw new HostError(ErrorCodes.POLICY_DENIED, why);
-    const st = streamTypeOf(url, it.mime);
-    if (st) return { url, ok: false, skipped: true, stream_type: st, error: "stream manifests are detection-only; use yt-dlp/ffmpeg with this URL" };
+    let st = streamTypeOf(url, it.mime);
     let size: number | undefined;
     let mime = it.mime;
     let chosen = method;
-    if (method === "auto" || !mime) {
+    if (!st && (method === "auto" || !mime)) {
       const h = await toExt(c.session, "media.head", { url }, 30000).catch(() => ({}));
       size = h.bytes;
       mime = mime || h.mime;
-      if (h.mime && streamTypeOf(url, h.mime)) return { url, ok: false, skipped: true, stream_type: streamTypeOf(url, h.mime), error: "stream manifest: detection-only" };
+      if (h.mime) st = streamTypeOf(url, h.mime);
+    }
+    if (st) {
+      if (opts.streams === "skip") return { url, ok: false, skipped: true, stream_type: st, error: "stream manifest skipped (streams: \"skip\")" };
+      return downloadStreamItem(c, url, st, it.name, dir, policy, opts);
     }
     if (size !== undefined && size > policy.maxDownloadBytes) throw new HostError(ErrorCodes.POLICY_DENIED, `file too large (${size} > maxDownloadBytes)`);
     if (method === "auto") chosen = size !== undefined && size > policy.fetchMaxBytes ? "browser" : "fetch";
@@ -418,28 +527,12 @@ export async function runNativeHost(argv: string[]) {
     const dest = uniquify(join(dir, name));
 
     if (chosen === "fetch") {
-      const transfer = randomBytes(8).toString("hex");
-      const part = dest + ".part";
-      const ws = createWriteStream(part, { mode: 0o644 });
-      let finish!: () => void;
-      const finished = new Promise<void>((r) => (finish = r));
-      const t = { chain: Promise.resolve(), ws, bytes: 0, finished, finish, error: undefined as string | undefined };
-      transfers.set(transfer, t);
       try {
-        const r = await toExt(c.session, "media.fetch", { url, transfer, maxBytes: Math.min(policy.fetchMaxBytes, policy.maxDownloadBytes) }, 15 * 60 * 1000);
-        await Promise.race([finished, new Promise((_, rej) => setTimeout(() => rej(new Error("transfer did not finish")), 60000))]);
-        if (t.error) throw new HostError(ErrorCodes.INTERNAL, t.error);
-        moveFile(part, dest);
-        return { url, ok: true, path: dest, bytes: t.bytes, mime: r.mime?.split(";")[0] ?? mime, method: "fetch" };
+        const r = await fetchToFile(c, url, dest, Math.min(policy.fetchMaxBytes, policy.maxDownloadBytes));
+        return { url, ok: true, path: dest, bytes: r.bytes, mime: r.mime?.split(";")[0] ?? mime, method: "fetch" };
       } catch (e: any) {
-        try {
-          ws.destroy();
-          if (existsSync(part)) unlinkSync(part);
-        } catch {}
         if (method === "auto" && e?.data?.tooLarge) chosen = "browser";
         else throw e;
-      } finally {
-        transfers.delete(transfer);
       }
     }
     // browser download manager path

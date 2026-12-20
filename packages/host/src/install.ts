@@ -58,8 +58,9 @@ export function install(args: string[]) {
       writeFileSync(f, JSON.stringify(manifest, null, 2) + "\n");
       written.push(f);
       if (os === "win32") {
-        const key = b === "chrome" ? `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}` : `HKCU\\Software\\Mozilla\\NativeMessagingHosts\\${HOST_NAME}`;
-        execFileSync("reg", ["add", key, "/ve", "/t", "REG_SZ", "/d", f, "/f"]);
+        // Chrome, Chromium, Edge and Brave each read their own registry key
+        const vendors = b === "chrome" ? ["Google\\Chrome", "Chromium", "Microsoft\\Edge", "BraveSoftware\\Brave-Browser"] : ["Mozilla"];
+        for (const v of vendors) execFileSync("reg", ["add", `HKCU\\Software\\${v}\\NativeMessagingHosts\\${HOST_NAME}`, "/ve", "/t", "REG_SZ", "/d", f, "/f"]);
       }
     }
   }

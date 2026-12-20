@@ -12,6 +12,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@nohead/protocol": "workspace:*",
+    "fast-xml-parser": "^5.12.1",
     "qrcode": "1.5.4",
     "zod": "^4.0.0"
   },

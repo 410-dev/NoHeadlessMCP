@@ -60,6 +60,9 @@ Chrome 137+ also removed `--load-extension` for branded builds. Loading the unpa
 | | Chrome | Firefox |
 |---|---|---|
 | click/hover/type/keys | `chrome.debugger` → `Input.*` (trusted, `isTrusted=true`); falls back to synthetic when the page is hidden or the debugger can't attach | synthetic DOM events (`PointerEvent`/`MouseEvent`, native value setter + `input`/`change`, `requestSubmit` on Enter) |
+| point input (`x, y`): click, hover, drag, wheel | `Input.dispatchMouseEvent` at viewport coordinates (`mouseMoved` with `buttons` for drags, `mouseWheel`); the browser routes it into any frame, including OOPIFs | `elementFromPoint` (through open shadow roots) + synthetic pointer/mouse/wheel events with `clientX/Y`; stops at an iframe element |
+| viewport screenshot | `Page.captureScreenshot`, resized to CSS pixels (OffscreenCanvas) unless `scale: device` | `tabs.captureTab`, resized the same way |
+| response bodies | `Network.enable` + `Target.setAutoAttach {flatten}` (child sessions for OOPIFs), events kept in a per-tab ring buffer, `Network.getResponseBody` on demand | unsupported |
 | evaluate | `Runtime.evaluate` (bypasses page CSP) | `scripting.executeScript` in the MAIN world |
 | full-page screenshot | `Page.captureScreenshot` (`captureBeyondViewport`) | `tabs.captureTab` with a page rect |
 | element screenshot | `captureVisibleTab` then crop with OffscreenCanvas | `tabs.captureTab` with the element rect |
@@ -73,7 +76,11 @@ Chrome 137+ also removed `--load-extension` for branded builds. Loading the unpa
 5. `media.download` runs in the host and picks a path:
    * `fetch` path: `media.head` decides. The extension `fetch`es with the browser's cookies and streams chunks, and the host writes `.part` then renames it.
    * `browser` path: `downloads.download` into `<browser downloads>/nohead/`, then the host moves the file into `downloadDir`.
-   * Streams are skipped (detection-only).
+   * Streams (`packages/host/src/streams.ts`): manifests and AES keys come through `media.text`, segments through the `fetch` path (with `Range` for byte ranges) into a temp dir, `pool`ed (default 6). HLS AES-128 is decrypted in the host (IV from the tag or the media sequence number). Tracks are concatenated (init segment first) and remuxed with `ffmpeg -c copy`; DRM and live DASH are refused.
+
+## Profiles on demand
+
+`packages/host/src/profiles.ts`. On `hello` a Chrome native host finds its browser by walking up its parent processes (`ps`, `/proc`, `Win32_Process`), derives the user data dir (or takes `--user-data-dir`), asks the extension to store a nonce (`ext.probe`) and scans `<profile>/Local Extension Settings/<id>/*.log|*.ldb` for it. Other profiles with that storage are recorded too, labelled from the stored `nhLabel`. Results go to `~/.nohead/profiles.json`; `profileDirs` in the config overrides them (needed on macOS, where the data dir is usually unreadable for other programs). Clients that find no connected instance for a known id launch the browser with `--profile-directory=<dir> --new-window chrome-extension://<id>/keepalive.html` (via `open -na` on macOS) and wait up to 30 s; the page minimizes its own window. The gateway does the same through `host.launchProfile` on any linked host.
 
 ## Security
 
@@ -92,15 +99,16 @@ Chrome 137+ also removed `--load-extension` for branded builds. Loading the unpa
 ```
 packages/protocol    shared types, method names, media helpers & filter
 packages/extension   background.ts, content.ts, main-world.ts, popup; esbuild → dist/{chrome,firefox}
-packages/host        nohead.ts (entry), native-host.ts, mcp.ts, client.ts (TS SDK), install.ts, config.ts
+packages/host        nohead.ts (entry), native-host.ts, mcp.ts, client.ts (TS SDK), install.ts, config.ts, streams.ts (HLS/DASH), profiles.ts, gateway.ts, oauth.ts
 packages/sdk-python  dependency-free Python client
-tests/fixtures       local fixture server (two origins, cookie-protected file, 60 MB file, HLS/DASH)
+tests/fixtures       local fixture server (two origins, cookie-protected file, 60 MB file, canvas + cross-origin iframe, JSON APIs, real HLS/DASH generated with ffmpeg)
 tests/e2e            MCP-driven E2E suite (both browsers), Python smoke test
+tests/unit           no-browser tests: stream parsing/assembly, profile mapping
 ```
 
 ## Out of scope / future work
 
-* Downloading streams (HLS/DASH). Only detection is supported.
 * A launch-mode backend (a CDP or BiDi dedicated profile), for headful automation without the extension.
-* Network body capture (CDP `Network.getResponseBody`) on Chrome.
+* Network body capture on Firefox (`webRequest.filterResponseData`).
+* DRM-protected and live DASH streams.
 * AMO signing in CI, for permanent Firefox installs.

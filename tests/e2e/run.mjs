@@ -3,14 +3,14 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 const execFileP = promisify(execFile);
 import { existsSync, readFileSync, writeFileSync, statSync, rmSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { start } from "../fixtures/server.mjs";
+import { start, makeStreams } from "../fixtures/server.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const NOHEAD = join(root, "packages/host/dist/nohead.mjs");
@@ -20,7 +20,7 @@ const only = arg("--only");
 const CONFIG = join(process.env.NOHEAD_HOME || join(homedir(), ".nohead"), "config.json");
 
 async function mcpClient(browser, session) {
-  const transport = new StdioClientTransport({ command: process.execPath, args: [NOHEAD, "mcp", "--browser", browser, ...(session ? ["--session", session] : [])], stderr: "inherit" });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [NOHEAD, "mcp", "--browser", browser, ...(session ? ["--session", session] : [])], env: { ...process.env }, stderr: "inherit" });
   const client = new Client({ name: "nohead-e2e", version: "0.0.0" });
   await client.connect(transport);
   const call = async (name, a = {}) => {
@@ -31,7 +31,7 @@ async function mcpClient(browser, session) {
       e.code = t?.split(":")[0];
       throw e;
     }
-    if (r.content?.[0]?.type === "image") return { image: r.content[0] };
+    if (r.content?.[0]?.type === "image") return { image: r.content[0], text: r.content.find((c) => c.type === "text")?.text };
     try {
       return JSON.parse(t);
     } catch {
@@ -309,7 +309,7 @@ async function suite(browser, base) {
       assert(by["archive.zip"].ok && statSync(by["archive.zip"].path).size === 12345, JSON.stringify(by["archive.zip"]));
       assert(by["secret.png"].ok && readFileSync(by["secret.png"].path).subarray(1, 4).toString() === "PNG", "cookie-protected download: " + JSON.stringify(by["secret.png"]));
       assert(!by["tool.exe"].ok && /blocked/.test(by["tool.exe"].error), "exe should be blocked");
-      assert(!by["master.m3u8"].ok && by["master.m3u8"].skipped, "stream skipped");
+      assert(!by["master.m3u8"].ok && !by["master.m3u8"].skipped, "broken stream fails: " + JSON.stringify(by["master.m3u8"]));
       assert(by["big.zip"].ok && by["big.zip"].method === "browser" && statSync(by["big.zip"].path).size === 60 * 1024 * 1024, JSON.stringify(by["big.zip"]));
       assert(by["big.zip"].path.startsWith(join(baseDir, sub)), "browser download moved into dir");
       // items from list_media work too
@@ -329,6 +329,145 @@ async function suite(browser, base) {
   });
 
   // ---------------- concurrency / isolation
+  // ---------------- streams (HLS / DASH)
+  await test("download_media streams (HLS ts+AES, fMP4+audio, byterange, DASH)", async () => {
+    if (!makeStreams()) throw new Error("ffmpeg needed for stream fixtures");
+    const pol = JSON.parse(readFileSync(CONFIG, "utf8"));
+    const baseDir = (pol.downloadDir || "~/Downloads/nohead").replace(/^~/, homedir());
+    const sub = `e2e-streams-${browser}-${Date.now()}`;
+    const probe = (f) => execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,height:format=duration", "-of", "json", f], { encoding: "utf8" });
+    try {
+      const urls = ["/streams/hls-ts/master.m3u8", "/streams/hls-fmp4/master.m3u8", "/streams/hls-byterange/media.m3u8", "/streams/dash/manifest.mpd"].map((p) => base + p);
+      const r = await call("download_media", { urls, dir: sub });
+      assert(r.ok === 4, JSON.stringify(r.results.map((x) => x.error ?? x.path)));
+      for (const x of r.results) {
+        assert(x.method === "stream" && x.muxed && x.path.endsWith(".mp4"), JSON.stringify(x));
+        const info = JSON.parse(probe(x.path));
+        const types = info.streams.map((s) => s.codec_type).sort().join(",");
+        assert(types === "audio,video", `${x.url}: streams ${types}`);
+        assert(Math.abs(Number(info.format.duration) - 4) < 0.3, `${x.url}: duration ${info.format.duration}`);
+        assert(info.streams.find((s) => s.codec_type === "video").height === 180, `${x.url}: best quality`);
+      }
+      assert(r.results[0].tracks[0].encrypted, "AES-128 track (key needs the browser cookie)");
+      assert(r.results[1].tracks.length === 2 && r.results[3].tracks.length === 2, "separate audio tracks");
+      const lo = await call("download_media", { urls: [base + "/streams/dash/manifest.mpd", base + "/streams/hls-ts/master.m3u8"], dir: sub, quality: "worst" });
+      for (const x of lo.results) assert(JSON.parse(probe(x.path)).streams.find((s) => s.codec_type === "video").height === 90, "worst quality: " + JSON.stringify(x));
+      const raw = await call("download_media", { urls: [base + "/streams/hls-fmp4/master.m3u8"], dir: sub, remux: false });
+      assert(raw.results[0].files.length === 2 && !raw.results[0].muxed, JSON.stringify(raw.results[0]));
+      const skip = await call("download_media", { urls: [base + "/streams/dash/manifest.mpd"], dir: sub, streams: "skip" });
+      assert(skip.results[0].skipped, "streams: skip");
+    } finally {
+      rmSync(join(baseDir, sub), { recursive: true, force: true });
+    }
+  });
+
+  // ---------------- coordinates (canvas / WebGL-style pages)
+  const trustedExpected = browser === "chrome";
+  const logText = async () => (await call("get_content", { format: "text", selector: "#log" })).toString();
+  let vp;
+  await test("screenshot: CSS scale matches viewport", async () => {
+    await call("navigate", { url: `${base}/canvas.html` });
+    await call("wait_for", { text: "api world" });
+    const s = await call("screenshot");
+    const png = Buffer.from(s.image.data, "base64");
+    const w = png.readUInt32BE(16), h = png.readUInt32BE(20);
+    const m = /viewport (\d+)x(\d+)/.exec(s.text || "");
+    assert(m, "viewport meta: " + s.text);
+    vp = { w: Number(m[1]), h: Number(m[2]) };
+    assert(w === vp.w && h === vp.h, `image ${w}x${h} vs viewport ${vp.w}x${vp.h}`);
+    const j = await call("screenshot", { format: "jpeg", quality: 50 });
+    assert(Buffer.from(j.image.data, "base64")[0] === 0xff, "jpeg");
+  });
+  await test("click at x,y (canvas)", async () => {
+    const r = await call("click", { x: 200, y: 300 });
+    assert(r.trusted === trustedExpected && /canvas/.test(r.clicked), JSON.stringify(r));
+    await call("wait_for", { text: "click 200,300 b0", selector: "#log" });
+    has(await logText(), `pointerdown 200,300 b0 trusted:${trustedExpected}`);
+    await call("click", { x: 250, y: 320, button: "right" });
+    await call("wait_for", { text: "contextmenu 250,320 b2" });
+    await call("click", { x: 260, y: 330, double: true });
+    await call("wait_for", { text: "dblclick 260,330" });
+  });
+  await test("drag x,y -> to_x,to_y", async () => {
+    const r = await call("drag", { x: 100, y: 300, to_x: 400, to_y: 260, steps: 10, duration_ms: 200 });
+    assert(r.trusted === trustedExpected, JSON.stringify(r));
+    const t = await logText();
+    has(t, "dragmove 400,260 buttons1");
+    has(t, "pointerup 400,260");
+    const n = Number(/dragmove 400,260 buttons1 n(\d+)/.exec(t)?.[1] ?? 0);
+    assert(n >= 8, "moves: " + n);
+  });
+  await test("wheel at x,y", async () => {
+    const r = await call("scroll", { x: 300, y: 310, dy: 120 });
+    assert(r.trusted === trustedExpected, JSON.stringify(r));
+    await call("wait_for", { text: "wheel 300,310 dy120", timeout: 3000 });
+  });
+  await test("hover x,y + out-of-viewport error + wait ms", async () => {
+    const h = await call("hover", { x: 150, y: 150 });
+    assert(/canvas/.test(h.hovered), JSON.stringify(h));
+    let err;
+    try {
+      await call("click", { x: 5000, y: 10 });
+    } catch (e) {
+      err = e;
+    }
+    assert(err && /outside the viewport/.test(err.message), "out of viewport: " + err?.message);
+    const t0 = Date.now();
+    const w = await call("wait_for", { ms: 400 });
+    assert(w.waited_ms === 400 && Date.now() - t0 >= 390, JSON.stringify(w));
+  });
+  await test("click x,y inside a cross-origin iframe", async () => {
+    const h = Number(/viewport \d+x(\d+)/.exec((await call("screenshot")).text)[1]);
+    const y = h - 22 - 75; // iframe: 150px tall, bottom 20 + 2px border
+    const r = await call("click", { x: 120, y });
+    assert(r.frame && r.frame.includes("canvas-frame"), JSON.stringify(r));
+    // the iframe's top edge depends on the viewport height at click time (the debugger infobar can change it)
+    if (browser === "chrome") await call("wait_for", { text: `frame click 98,${y - (r.viewport.height - 172)} trusted:true`, timeout: 3000 });
+    else assert(r.note?.includes("iframe"), "firefox note");
+  });
+
+  // ---------------- network body capture
+  await test("network_capture + network_body", async () => {
+    if (browser !== "chrome") {
+      let err;
+      try {
+        await call("network_capture", { enable: true });
+      } catch (e) {
+        err = e;
+      }
+      assert(err && /unsupported/.test(err.message), "firefox: unsupported");
+      return;
+    }
+    const prev = (await call("tabs_list")).current;
+    const o = await call("tab_open", { url: `${base}/canvas.html`, capture_network: true });
+    assert(o.capture?.capturing, JSON.stringify(o));
+    await call("wait_for", { text: "echo" });
+    const log = await call("network_log", { url_regex: "/api/" });
+    assert(log.source === "cdp" && log.entries.every((e) => e.request_id), JSON.stringify(log));
+    const doc = (await call("network_log", { type: "Document" })).entries;
+    assert(doc.some((e) => e.url.endsWith("/canvas.html")), "first document request captured: " + JSON.stringify(doc));
+    const b = await call("network_body", { url_regex: "data\\.json" });
+    has(b, '"hello":"world"');
+    has(b, "untrusted-page-content");
+    const echo = await call("network_body", { url_regex: "/api/echo", include_request: true });
+    has(echo, "matterport");
+    // request in an out-of-process (cross-site) iframe
+    await call("wait_for", { ms: 300 });
+    const fr = await call("network_body", { url_regex: "frame\\.json" });
+    has(fr, '"frame":true');
+    const f = join(root, "tests/.out", `body-${Date.now()}.json`);
+    mkdirSync(dirname(f), { recursive: true });
+    const sv = await call("network_body", { url_regex: "data\\.json", save_to: f });
+    assert(JSON.parse(readFileSync(f, "utf8")).hello === "world" && sv.saved_bytes > 0, JSON.stringify(sv));
+    rmSync(f);
+    const st = await call("network_capture", { enable: false });
+    assert(st.capturing === false, JSON.stringify(st));
+    const after = await call("network_log", { limit: 3 });
+    assert(after.source === "webRequest", "back to webRequest log");
+    await call("tab_close", { tab: o.tab.id });
+    await call("tab_focus", { tab: prev });
+  });
+
   await test("parallel sessions + tab isolation", async () => {
     const B = await mcpClient(browser);
     try {

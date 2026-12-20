@@ -32,15 +32,23 @@ Browser (global: --browser B, --session NAME (default "cli"), --tab ID, --json):
   nohead snapshot [--ref e1 | --selector CSS]
   nohead content [--format markdown|text|links]
   nohead html [--source] [--strip] [--selector CSS] [-o file]
-  nohead screenshot [-o file.png] [--full] [--ref e1]
-  nohead click <ref> | type <ref> <text> [--submit] [--clear] | press <keys>
-  nohead wait --text T | --selector CSS [--gone] [--timeout MS]
+  nohead screenshot [-o file.png] [--full] [--ref e1] [--css] [--jpeg]
+  nohead click <ref> | click --x X --y Y [--button right] [--double]
+  nohead type <ref> <text> [--submit] [--clear] | press <keys>
+  nohead hover --x X --y Y | drag X Y TO_X TO_Y [--steps N] [--duration MS]
+  nohead wheel X Y [--dy N] [--dx N]                    mouse wheel at a viewport point
+  nohead wait --text T | --selector CSS [--gone] [--timeout MS] | wait --ms N
+  nohead capture on|off|status [--regex RE]             (Chrome) record responses incl. bodies
+  nohead body [--id REQUEST_ID | --regex RE] [-o file]  (Chrome) response body of a captured request
   nohead eval <expression>
   nohead console | network
   nohead media [--kind image,video] [--ext jpg,png] [--min-width N] [--min-bytes N]
                [--domain host] [--exclude-domain host] [--same-origin] [--regex RE]
                [--visible] [--scroll] [--source dom,css,...] [--all-srcset]
   nohead media download [--from FILE|-] [urls...] [-o SUBDIR] [--method auto|fetch|browser]
+                        [--quality best|worst|720] [--no-remux]   (HLS/DASH streams too)
+  nohead profile [list] | set <id> "<Profile dir>" | launch <id>
+                                                        profiles opened on demand when not connected
   nohead call <method> [json-params]                    raw JSON-RPC
   nohead reload-extension                               (dev) reload the extension
 `;
@@ -54,7 +62,7 @@ function parse(argv: string[]) {
     else if (a.startsWith("--")) {
       const k = a.slice(2);
       const next = argv[i + 1];
-      const boolish = ["all", "json", "source", "strip", "full", "submit", "clear", "gone", "same-origin", "visible", "scroll", "all-srcset", "current-window", "http", "chrome", "firefox", "readability"];
+      const boolish = ["all", "json", "source", "strip", "full", "submit", "clear", "gone", "same-origin", "visible", "scroll", "all-srcset", "current-window", "http", "chrome", "firefox", "readability", "css", "jpeg", "double", "no-remux"];
       if (boolish.includes(k) || next === undefined || next.startsWith("--")) flags[k] = true;
       else flags[k] = argv[++i];
     } else pos.push(a);
@@ -121,6 +129,23 @@ async function main() {
     console.log(VERSION);
     return;
   }
+  if (cmd === "profile" || cmd === "profiles") {
+    const { listLaunchable, launchProfile } = await import("./profiles.js");
+    const { updatePolicy } = await import("./config.js");
+    const sub = argv[1];
+    if (sub === "set") {
+      if (!argv[2] || argv[3] === undefined) throw new Error('usage: nohead profile set <chrome|chrome:label> "<Profile dir>"   (Profile Path in chrome://version; "" removes)');
+      console.log(JSON.stringify(updatePolicy({ profileDirs: { [argv[2]]: argv[3] } }).profileDirs, null, 2));
+    } else if (sub === "launch") {
+      console.log(JSON.stringify(launchProfile(argv[2]), null, 2));
+    } else {
+      const live = new Set((await discover()).map((b) => (b.label ? `${b.browser}:${b.label}` : b.browser)));
+      const l = listLaunchable();
+      if (!l.length) console.log('no known profiles yet (learned when a profile connects, or: nohead profile set chrome "Profile 3")');
+      for (const p of l) console.log(`${p.id}\t${p.profileDir}\t${p.profileName ?? ""}\t${live.has(p.id) ? "online" : "offline"}\t${p.updated === "config" ? "config" : "discovered"}`);
+    }
+    return;
+  }
   if (cmd === "status") {
     const l: any[] = process.env.NOHEAD_URL ? await new NoHead().listBrowsers() : await discover();
     if (process.env.NOHEAD_URL) console.log(`(via gateway ${process.env.NOHEAD_URL})`);
@@ -173,15 +198,37 @@ async function main() {
         break;
       }
       case "screenshot": {
-        const r = await nh.call("page.screenshot", { ...base, full_page: !!flags.full, ref: flags.ref, selector: flags.selector });
-        const f = (flags.o as string) ?? `screenshot-${Date.now()}.png`;
+        const r = await nh.call("page.screenshot", { ...base, full_page: !!flags.full, ref: flags.ref, selector: flags.selector, scale: flags.css ? "css" : undefined, format: flags.jpeg ? "jpeg" : undefined });
+        const f = (flags.o as string) ?? `screenshot-${Date.now()}.${flags.jpeg ? "jpg" : "png"}`;
         writeFileSync(f, Buffer.from(r.data, "base64"));
         console.log(f);
         break;
       }
       case "click":
-        out(await nh.call("page.click", { ...base, ref: pos[0], selector: flags.selector }));
+        out(await nh.call("page.click", { ...base, ref: pos[0], selector: flags.selector, x: num(flags.x), y: num(flags.y), button: flags.button, double: !!flags.double || undefined }));
         break;
+      case "hover":
+        out(await nh.call("page.hover", { ...base, ref: pos[0], selector: flags.selector, x: num(flags.x), y: num(flags.y) }));
+        break;
+      case "drag":
+        out(await nh.call("page.drag", { ...base, x: num(pos[0]), y: num(pos[1]), to_x: num(pos[2]), to_y: num(pos[3]), steps: num(flags.steps), duration_ms: num(flags.duration), button: flags.button }));
+        break;
+      case "wheel":
+        out(await nh.call("page.scroll", { ...base, x: num(pos[0]), y: num(pos[1]), dx: num(flags.dx), dy: num(flags.dy) }));
+        break;
+      case "capture":
+        out(await nh.call("page.networkCapture", { ...base, ...(pos[0] === "on" ? { enable: true, url_regex: flags.regex } : pos[0] === "off" ? { enable: false } : {}) }));
+        break;
+      case "body": {
+        const r = await nh.call("page.networkBody", { ...base, request_id: flags.id, url_regex: flags.regex });
+        const buf = r.base64 ? Buffer.from(r.body, "base64") : Buffer.from(r.body, "utf8");
+        if (flags.o) {
+          writeFileSync(flags.o as string, buf);
+          const { body, ...meta } = r;
+          out({ ...meta, saved: flags.o });
+        } else process.stdout.write(buf);
+        break;
+      }
       case "type":
         out(await nh.call("page.type", { ...base, ref: pos[0], text: pos.slice(1).join(" "), submit: !!flags.submit, clear: !!flags.clear }));
         break;
@@ -189,7 +236,7 @@ async function main() {
         out(await nh.call("page.press", { ...base, key: pos.join(" ") }));
         break;
       case "wait":
-        out(await nh.call("page.waitFor", { ...base, text: flags.text, selector: flags.selector, gone: !!flags.gone, timeout: num(flags.timeout) }));
+        out(await nh.call("page.waitFor", { ...base, text: flags.text, selector: flags.selector, gone: !!flags.gone, timeout: num(flags.timeout), ms: num(flags.ms) }));
         break;
       case "eval":
         out(await nh.call("page.evaluate", { ...base, expression: pos.join(" ") }));
@@ -210,7 +257,8 @@ async function main() {
             const arr = Array.isArray(parsed) ? parsed : parsed.items ?? [];
             for (const x of arr) typeof x === "string" ? urls.push(x) : items.push(x);
           }
-          out(await nh.call("media.download", { items, urls, dir: flags.o, method: flags.method, concurrency: num(flags.concurrency) }));
+          const q = flags.quality as string | undefined;
+          out(await nh.call("media.download", { items, urls, dir: flags.o, method: flags.method, concurrency: num(flags.concurrency), quality: q && /^\d+$/.test(q) ? Number(q) : q, remux: flags["no-remux"] ? false : undefined }));
           break;
         }
         const r = await nh.call("media.list", {

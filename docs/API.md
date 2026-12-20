@@ -35,6 +35,8 @@ Most `page.*` methods accept these:
 |---|---|---|
 | `host.hello` | – | `{browser, version, extension, pid, socket, session}` |
 | `host.policy` | – | current policy |
+| `host.profiles` | – | `{profiles, self}`: profiles that can be opened on demand |
+| `host.launchProfile` | `browser` (`chrome`, `chrome:label`) | Opens a window in that profile. Admin only; needs `autoLaunchProfiles`. |
 | `session.set` | `name`, `persistent?` (default true) | `{session, persistent}`. Named sessions keep their tabs/current tab across reconnects. |
 
 ## Tabs
@@ -42,7 +44,7 @@ Most `page.*` methods accept these:
 | method | params | result |
 |---|---|---|
 | `tabs.list` | `all?` | `{tabs:[{id,url,title,active,status,windowId,owner,granted}], current}` |
-| `tabs.open` | `url?`, `window?: "dedicated"\|"current"`, `wait?: "load"\|"none"`, `active?` | `{tab}` |
+| `tabs.open` | `url?`, `window?: "dedicated"\|"current"`, `wait?: "load"\|"none"`, `active?`, `capture_network?` (Chrome: start `page.networkCapture` before loading) | `{tab}` |
 | `tabs.close` / `tabs.focus` | `tab?` | |
 | `tabs.claim` | `tab` | Takes an orphaned or user-granted tab. |
 | `tabs.keep` | `tab?`, `keep?`, `ttl_minutes?` (null = policy default) | Exempts a tab from TTL, or sets its own idle TTL. |
@@ -71,21 +73,24 @@ Two methods are for admin clients only (the local socket, or the gateway's admin
 |---|---|
 | `page.navigate` | `url`, `wait?`, `timeout?` |
 | `page.back` / `page.forward` / `page.reload` | `hard?` (reload) |
-| `page.waitFor` | `text?`, `selector?`, `gone?`, `state?: visible\|attached`, `timeout?` (default 10000) |
+| `page.waitFor` | `text?`, `selector?`, `gone?`, `state?: visible\|attached`, `timeout?` (default 10000); or only `ms` (plain delay, max 60000) |
 | `page.snapshot` | `ref?`/`selector?` scope, `max_chars?` (default 40000) |
 | `page.content` | `format: markdown\|text\|links`, `readability?`, `max_chars?` |
 | `page.html` | `mode: rendered\|source`, `strip?: true\|string[]`, `include_shadow_dom?`, `include_iframes?`, `max_chars?` |
-| `page.screenshot` | `ref?`/`selector?`, `full_page?`, `format?: png\|jpeg` |
-| `page.click` | `ref`/`selector`, `double?`, `button?`, `trusted?: true\|false\|"auto"` |
-| `page.hover` | `ref`/`selector`, `trusted?` |
+| `page.screenshot` | `ref?`/`selector?`, `full_page?`, `format?: png\|jpeg`, `quality?` (jpeg, 1–100), `scale?: device\|css` (viewport shots; `css` = click coordinates). Viewport results include `width`, `height`, `viewport {width,height,dpr}`, `scale`. |
+| `page.click` | `ref`/`selector` **or** `x`,`y` (viewport CSS px), `double?`, `button?`, `trusted?: true\|false\|"auto"`. Point clicks return the element under the point, `frame` (if it is an iframe) and `viewport`. |
+| `page.hover` | `ref`/`selector` or `x`,`y`, `trusted?` |
+| `page.drag` | `x`, `y`, `to_x`, `to_y`, `button?`, `steps?` (12), `duration_ms?` (300), `trusted?` |
 | `page.type` | `ref`/`selector`, `text`, `clear?`, `submit?`, `trusted?` |
 | `page.fillForm` | `fields:[{ref\|selector, value, type?: text\|select\|checkbox}]` |
 | `page.press` | `key` (`"Enter"`, `"Control+a"`, `"ArrowDown ArrowDown Enter"`), `ref?` |
 | `page.select` | `ref`/`selector`, `values` (option values or labels) |
-| `page.scroll` | `ref?`, `dx?`, `dy?`, `to?: top\|bottom` |
+| `page.scroll` | `ref?`, `dx?`, `dy?`, `to?: top\|bottom`; with `x`,`y`: a mouse-wheel event at that point (`dy` default 100) |
 | `page.evaluate` | `expression`. Requires `allowEvaluate`. |
 | `page.console` | `level?`, `clear?`, `limit?` |
-| `page.network` | `url_regex?`, `type?`, `limit?`, `clear?` |
+| `page.network` | `url_regex?`, `type?`, `mime?`, `limit?`, `clear?`, `source?: capture\|webRequest`. Returns `{source, entries}`; with a capture running, entries carry `request_id`. |
+| `page.networkCapture` | `enable?` (no args = status), `url_regex?`, `headers?`, `max_entries?` (2000), `clear?` (true). Chrome only. |
+| `page.networkBody` | `request_id` or `url_regex`/`type`/`mime` (latest finished match), `max_bytes?` (20 MB), `include_request?`. Returns the entry plus `body`, `base64`, `size`, `truncated`. |
 
 ### Snapshot format
 
@@ -142,6 +147,13 @@ Params:
 | `filename?` | File name, for a single URL |
 | `method?` | `auto`, `fetch` or `browser` |
 | `concurrency?` | Parallel downloads |
+| `quality?` | Streams: `best` (default), `worst`, or a max video height |
+| `audio?` | Streams: fetch a separate audio rendition (default true) |
+| `remux?` | Streams: remux to one `.mp4`/`.m4a` with ffmpeg (default true when installed) |
+| `segment_concurrency?` | Streams: parallel segment downloads (default 6) |
+| `streams?` | `download` (default) or `skip` |
+
+Stream results have `method: "stream"`, `stream_type`, `path`, `files`, `tracks`, `variant`, `variants`, `duration`, `segments`, `muxed`.
 
 Result: `{dir, ok, failed, results:[{url, ok, path?, bytes?, mime?, method?, error?, skipped?, stream_type?}]}`
 
