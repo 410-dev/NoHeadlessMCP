@@ -17,6 +17,8 @@ import { buildServer, type Backend } from "./mcp.js";
 import { NoHeadError } from "./client.js";
 import { ADMIN_HTML } from "./admin-ui.js";
 import { createOAuth, createTotp, type Instance } from "./oauth.js";
+import { createUpstreams } from "./upstream.js";
+import { createProxy } from "./proxy.js";
 
 const DATA = process.env.NOHEAD_DATA || join(homedir(), ".nohead", "gateway");
 const KEYS_PATH = join(DATA, "keys.json");
@@ -287,6 +289,12 @@ export async function runGateway(args: string[]) {
     access,
     instances: (): Instance[] => liveLinks().map((l) => ({ spec: specOf(l), browser: l.browser, label: l.label, hostname: l.hostname })),
   });
+  // tools of other MCP servers offered on /mcp next to the browser tools (Full Computer: the computer itself)
+  const upstreams = createUpstreams(DATA);
+  if (upstreams.length) console.error(`upstream MCP servers: ${upstreams.map((u) => `${u.spec.name} (${u.spec.url})`).join(", ")}`);
+  // path routes forwarded to local services (Full Computer: /vm, /desktop)
+  const proxy = createProxy({ dataDir: DATA, isAdminKey: (raw) => { const k = findKey(raw); return k?.admin && !k.oauth ? k.name : null; }, totp: createTotp(DATA), access });
+  if (proxy.routes.length) console.error(`proxied paths: ${proxy.routes.map((r) => `${r.prefix} -> ${r.target}${r.public ? " (public)" : ""}`).join(", ")}`);
   if (!loadKeys().length) console.error("warning: no API keys yet. Create one with: nohead gateway keys add <name>");
 
   // link listener
@@ -387,6 +395,7 @@ export async function runGateway(args: string[]) {
     try {
       if (url.pathname === "/health") return sendJson(res, 200, pub ? { ok: true } : { ok: true, version: VERSION, browsers: liveLinks().map((l) => l.browser) });
       if (await oauth.handle(req, res, url, baseUrl(req, pub))) return;
+      if (await proxy.handle(req, res, url, pub, pub ? first(req.headers["cf-connecting-ip"]) || first(req.headers["x-forwarded-for"]) || req.socket.remoteAddress : req.socket.remoteAddress)) return;
       if (url.pathname === "/mcp") {
         corsMcp(res);
         if (req.method === "OPTIONS") return void res.writeHead(204).end();
@@ -466,7 +475,7 @@ export async function runGateway(args: string[]) {
             if (t.sessionId) mcpSessions.delete(t.sessionId);
             backend.close();
           };
-          await buildServer(backend).connect(t);
+          await buildServer(backend, upstreams).connect(t);
           entry = { t, backend, key: key.id, lastSeen: Date.now() };
           access({ ip, key: key.name, mcp: "initialize", session: backend.session });
         }
@@ -480,6 +489,7 @@ export async function runGateway(args: string[]) {
     }
   };
   const srv = http.createServer(handler(false));
+  srv.on("upgrade", (req, socket, head) => proxy.upgrade(req, socket as net.Socket, head, false));
   // ---------------- admin API
   const adminCall = (l: Link, key: ApiKey, method: string, params: any = {}) => l.rpc(`admin-${key.id}`, `admin/${key.name}`, key.name, true, method, params, true);
   async function adminApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL, key: ApiKey) {
@@ -566,7 +576,7 @@ export async function runGateway(args: string[]) {
 
   srv.listen(httpPort, httpHost, () => console.error(`noheadless gateway ${VERSION} on http://${httpHost}:${httpPort} (MCP: /mcp, RPC: /v1/rpc)`));
   if (publicPort)
-    http.createServer(handler(true)).listen(publicPort, publicHost, () => console.error(`public listener (MCP + OAuth only) on http://${publicHost}:${publicPort}${publicUrls.length ? ` for ${publicUrls.join(", ")}` : ""}`));
+    http.createServer(handler(true)).on("upgrade", (req, socket, head) => proxy.upgrade(req, socket as net.Socket, head, true)).listen(publicPort, publicHost, () => console.error(`public listener (MCP + OAuth only) on http://${publicHost}:${publicPort}${publicUrls.length ? ` for ${publicUrls.join(", ")}` : ""}`));
 }
 
 export async function gatewayCommand(args: string[]) {
