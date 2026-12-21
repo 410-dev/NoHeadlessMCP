@@ -179,6 +179,37 @@ Test the whole flow (it opens no tabs): `NOHEAD_TOTP_SECRET=<base32> node tests/
 | `POST/GET/DELETE /mcp` | key or OAuth token | MCP Streamable HTTP |
 | `/.well-known/oauth-*`, `/oauth/*` | none / OAuth | OAuth 2.1 server (also on the public listener) |
 
+## Upstream MCP servers and path routes
+
+The gateway can be the single front door of a machine that offers more than a browser. [Full Computer](https://github.com/410-dev/FullComputer) uses both features below.
+
+**Upstream MCP servers** (`NOHEAD_UPSTREAMS` or `<data>/upstreams.json`): their tools are listed on `/mcp` next to the browser tools, and calls are forwarded with progress notifications. The gateway's own tools win on a name clash. An unreachable upstream offers no tools until it comes back.
+
+```json
+[{ "name": "computer", "url": "http://127.0.0.1:8765/mcp",
+   "headers": { "Authorization": "Bearer @/var/lib/full-computer/vm-key", "X-NNUI-User": "full-computer" },
+   "instructions": "Text appended to the server instructions." }]
+```
+
+A header value containing `@/path` is replaced by that file's contents, read on every connection.
+
+**Path routes** (`NOHEAD_PROXIES` or `<data>/proxies.json`): HTTP and WebSocket requests under a prefix are forwarded to a local service, with the prefix removed.
+
+```json
+[{ "prefix": "/vm", "target": "http://127.0.0.1:8765", "auth": "upstream", "public": true },
+ { "prefix": "/desktop", "target": "http://127.0.0.1:6080", "auth": "admin", "public": true,
+   "index": "/vnc.html?autoconnect=1&resize=scale&path=desktop/websockify" }]
+```
+
+| field | meaning |
+|---|---|
+| `auth: "upstream"` | passed through unchanged; the service checks its own credentials |
+| `auth: "admin"` | the gateway asks for an admin key (and the TOTP code when TOTP is set up) on `<prefix>/`, then sets an HttpOnly session cookie (`NOHEAD_PROXY_SESSION_HOURS`, default 12). The cookie and `Authorization` header are not forwarded. `<prefix>/__logout` signs out. |
+| `public` | also served on the public listener |
+| `index` | where `<prefix>/` redirects |
+
+Reserved prefixes (`/mcp`, `/admin`, `/oauth`, `/v1`, `/health`, `/.well-known`) are ignored.
+
 ## Operations
 
 * **Downloads** (`download_media`) land on the **browser machine**, in the `downloadDir` from its `~/.nohead/config.json`.
