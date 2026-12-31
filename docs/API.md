@@ -43,7 +43,7 @@ Most `page.*` methods accept these:
 
 | method | params | result |
 |---|---|---|
-| `tabs.list` | `all?` | `{tabs:[{id,url,title,active,status,windowId,owner,granted}], current}` |
+| `tabs.list` | `all?` | `{tabs:[{id,url,title,active,status,windowId,owner,granted}], current, total}` (`total`: every open tab, only as a number) |
 | `tabs.open` | `url?`, `window?: "dedicated"\|"current"`, `wait?: "load"\|"none"`, `active?`, `capture_network?` (Chrome: start `page.networkCapture` before loading) | `{tab}` |
 | `tabs.close` / `tabs.focus` | `tab?` | |
 | `tabs.claim` | `tab` | Takes an orphaned or user-granted tab. |

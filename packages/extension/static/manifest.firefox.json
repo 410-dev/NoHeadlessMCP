@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "NoHeadless",
   "description": "Lets local agents and scripts read and control this browser via the NoHeadless native host.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "browser_specific_settings": { "gecko": { "id": "nohead@nohead.dev", "strict_min_version": "128.0" } },
   "permissions": ["nativeMessaging", "tabs", "scripting", "webRequest", "downloads", "alarms", "storage", "<all_urls>"],
   "background": { "scripts": ["background.js"], "persistent": true },

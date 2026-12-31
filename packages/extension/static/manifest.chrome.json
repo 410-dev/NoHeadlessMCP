@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "NoHeadless",
   "description": "Lets local agents and scripts read and control this browser via the NoHeadless native host.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv6C6aszrhmksABJq3RNLHVspRvdldVj2mpccHvJKMamhNnTdwflLKL4oX9CkL0pHjo+cwsWov0bcJTdAFZ27+KcMDPqypIH2HZXopjWirGiP70fpneAceu/qwjOGId3BT/3OZWliu92r1sXJH5Gbpm//8vL9M8ZbSoYxsKLIlGXU5W+Q395++F7SviUmyzAVbZQKzaecpdTlIJ0kul+Lk26uuqj/fLRTcVS+UfWT7xNtE9fVWAyxs18UOIhYcRlre139F6kB5Bk+HZlpeOI43byumEStD8DVnTpiYZWudkr6sh74oEB6HWQUWkCLkYi0KXhgMQ6fm0Gxgzy9mpu9RwIDAQAB",
   "minimum_chrome_version": "116",
   "permissions": [

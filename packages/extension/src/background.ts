@@ -845,7 +845,7 @@ async function dispatch(method: string, p: any, session: string, policy: any): P
         if (p.all && (policy.allowUserTabs || userGranted.has(t.id))) return true;
         return userGranted.has(t.id);
       });
-      return { tabs: visible.map(tabInfo), current: current.get(session) ?? null };
+      return { tabs: visible.map(tabInfo), current: current.get(session) ?? null, total: tabs.length };
     }
     case "tabs.open": {
       if (p.capture_network && !IS_FIREFOX && p.url && p.url !== "about:blank") {
